@@ -1,0 +1,23 @@
+# Local development artifacts
+.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+
+# Training logs and outputs
+runs/
+wandb/
+rollouts/
+
+# Model weights and downloaded dependencies
+official_ckpts/
+hf_cache/
+*.pt
+*.pth
+*.ckpt
+
+# Datasets and generated geometry caches
+datasets/
+vggt_cache/
+vggt_cache_smoke/

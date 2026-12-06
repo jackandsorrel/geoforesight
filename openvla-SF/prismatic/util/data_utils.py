@@ -153,4 +153,10 @@ class PaddedCollatorForActionPrediction:
         )
         if dataset_names is not None:
             output["dataset_names"] = dataset_names
+        # GeoForesight cache coordinates are metadata, not model tensors.
+        for key in ("cache_episode_index", "cache_t", "cache_num_frames", "cache_suite"):
+            if key in instances[0]:
+                output[key] = [instance[key] for instance in instances]
+        if "cache_crop" in instances[0]:
+            output["cache_crop"] = torch.from_numpy(np.stack([instance["cache_crop"] for instance in instances]))
         return output

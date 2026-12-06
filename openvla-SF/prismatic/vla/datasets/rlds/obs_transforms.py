@@ -13,14 +13,38 @@ import tensorflow as tf
 from absl import logging
 
 
+def _cache_crop_box(seed: tf.Tensor, kwargs: Dict) -> tf.Tensor:
+    """Reproduce dlimp's random_resized_crop box without changing its RNG stream."""
+    full_box = tf.constant([0.0, 0.0, 1.0, 1.0], dtype=tf.float32)
+    if "random_resized_crop" not in kwargs.get("augment_order", []):
+        return full_box
+    crop_seed = seed
+    for op in kwargs["augment_order"]:
+        crop_seed = tf.random.stateless_uniform([2], crop_seed, maxval=tf.dtypes.int32.max, dtype=tf.int32)
+        if op == "random_resized_crop":
+            break
+    crop_kwargs = kwargs["random_resized_crop"]
+    scale, ratio = crop_kwargs["scale"], crop_kwargs["ratio"]
+    # Keep dlimp's original batch-of-one tensor shapes exactly: RNG values can
+    # depend on requested shape, not just on the seed.
+    random_scale = tf.random.stateless_uniform((1,), crop_seed, scale[0], scale[1])
+    log_ratio = (tf.math.log(ratio[0]), tf.math.log(ratio[1]))
+    random_ratio = tf.exp(tf.random.stateless_uniform((1,), crop_seed, log_ratio[0], log_ratio[1]))
+    new_height = tf.clip_by_value(tf.sqrt(random_scale / random_ratio), 0, 1)
+    new_width = tf.clip_by_value(tf.sqrt(random_scale * random_ratio), 0, 1)
+    height_offset = tf.random.stateless_uniform((1,), crop_seed, 0, 1 - new_height)
+    width_offset = tf.random.stateless_uniform((1,), crop_seed, 0, 1 - new_width)
+    boxes = tf.stack(
+        [height_offset, width_offset, height_offset + new_height, width_offset + new_width], axis=1
+    )
+    return boxes[0]
+
+
 # ruff: noqa: B023
 def augment(obs: Dict, seed: tf.Tensor, augment_kwargs: Union[Dict, Dict[str, Dict]]) -> Dict:
-    """Augments images, skipping padding images."""
+    """Augments images, skipping padding images, and records cache-space crop boxes."""
     image_names = {key[6:] for key in obs if key.startswith("image_")}
 
-    # "augment_order" is required in augment_kwargs, so if it's there, we can assume that the user has passed
-    # in a single augmentation dict (otherwise, we assume that the user has passed in a mapping from image
-    # name to augmentation dict)
     if "augment_order" in augment_kwargs:
         augment_kwargs = {name: augment_kwargs for name in image_names}
 
@@ -29,6 +53,8 @@ def augment(obs: Dict, seed: tf.Tensor, augment_kwargs: Union[Dict, Dict[str, Di
             continue
         kwargs = augment_kwargs[name]
         logging.debug(f"Augmenting image_{name} with kwargs {kwargs}")
+        if "cache_episode_index" in obs:
+            obs[f"cache_crop_{name}"] = _cache_crop_box(seed + i, kwargs)
         obs[f"image_{name}"] = tf.cond(
             obs["pad_mask_dict"][f"image_{name}"],
             lambda: dl.transforms.augment_image(

@@ -75,11 +75,25 @@ class RLDSBatchTransform:
 
         return_dict = dict(pixel_values=pixel_values, input_ids=input_ids, labels=labels, dataset_name=dataset_name, actions=actions)
 
+        # GeoForesight: preserve the stable RLDS episode/frame coordinates. These are
+        # plain Python scalars so the action collator can carry them as per-sample lists.
+        observation = rlds_batch["observation"]
+        if "cache_episode_index" in observation:
+            return_dict["cache_episode_index"] = int(observation["cache_episode_index"][0])
+            return_dict["cache_t"] = int(observation["timestep"][0])
+            return_dict["cache_num_frames"] = int(observation["cache_num_frames"][0])
+            suite_name = dataset_name.decode() if isinstance(dataset_name, bytes) else str(dataset_name)
+            return_dict["cache_suite"] = suite_name.replace("_no_noops", "")
+        if "cache_crop_primary" in observation and "cache_crop_wrist" in observation:
+            return_dict["cache_crop"] = np.stack(
+                [observation["cache_crop_primary"][0], observation["cache_crop_wrist"][0]]
+            ).astype(np.float32)
+
         # Add additional inputs
         if self.use_wrist_image:
             all_wrist_pixels = []
             for k in rlds_batch["observation"].keys():
-                if "wrist" in k:
+                if k.startswith("image_") and "wrist" in k:
                     img_wrist = Image.fromarray(rlds_batch["observation"][k][0])
                     pixel_values_wrist = self.image_transform(img_wrist)
                     all_wrist_pixels.append(pixel_values_wrist)
@@ -101,6 +115,7 @@ class RLDSDataset(IterableDataset):
         shuffle_buffer_size: int = 256_000,
         train: bool = True,
         image_aug: bool = False,
+        preserve_cache_metadata: bool = False,
     ) -> None:
         """Lightweight wrapper around RLDS TFDS Pipeline for use with PyTorch/OpenVLA Data Loaders."""
         self.data_root_dir, self.data_mix, self.batch_transform = data_root_dir, data_mix, batch_transform
@@ -127,6 +142,8 @@ class RLDSDataset(IterableDataset):
             load_language=True,
             action_proprio_normalization_type=ACTION_PROPRIO_NORMALIZATION_TYPE,
         )
+        for dataset_kwargs in per_dataset_kwargs:
+            dataset_kwargs["preserve_cache_metadata"] = preserve_cache_metadata
         rlds_config = dict(
             traj_transform_kwargs=dict(
                 window_size=1,                                      # If we wanted to feed / predict more than one step

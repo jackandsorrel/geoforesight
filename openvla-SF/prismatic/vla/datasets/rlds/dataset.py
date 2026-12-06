@@ -53,6 +53,7 @@ def make_dataset_from_rlds(
     action_normalization_mask: Optional[List[bool]] = None,
     num_parallel_reads: int = tf.data.AUTOTUNE,
     num_parallel_calls: int = tf.data.AUTOTUNE,
+    preserve_cache_metadata: bool = False,
 ) -> Tuple[dl.DLataset, dict]:
     """
     This function is responsible for loading a specific RLDS dataset from storage and getting it into a standardized
@@ -167,8 +168,11 @@ def make_dataset_from_rlds(
                 axis=1,
             )
 
-        # add timestep info
+        # Add timestep and optional stable episode metadata for future-feature caches.
         new_obs["timestep"] = tf.range(traj_len)
+        if preserve_cache_metadata:
+            new_obs["cache_episode_index"] = traj["_traj_index"]
+            new_obs["cache_num_frames"] = traj["_len"]
 
         # extracts `language_key` into the "task" dict
         task = {}
@@ -233,7 +237,14 @@ def make_dataset_from_rlds(
     # construct the dataset
     split = "train" if train else "val"
 
-    dataset = dl.DLataset.from_rlds(builder, split=split, shuffle=shuffle, num_parallel_reads=num_parallel_reads)
+    # Cache training requires stable IDs across epochs; vanilla SF keeps its original
+    # file-shuffle behavior. Frame-level shuffling is unchanged in both cases.
+    dataset = dl.DLataset.from_rlds(
+        builder,
+        split=split,
+        shuffle=False if preserve_cache_metadata else shuffle,
+        num_parallel_reads=num_parallel_reads,
+    )
 
     dataset = dataset.traj_map(restructure, num_parallel_calls)
     dataset = dataset.traj_map(
