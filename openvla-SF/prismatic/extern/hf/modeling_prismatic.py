@@ -515,8 +515,25 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
         noisy_action_projector=None,
         diffusion_timestep_embeddings=None,
         use_film: bool = False,
+        future_token_embeds=None,
+        action_conditioned_future: bool = False,
+        future_read_mask: bool = True,
     ) -> Union[Tuple, PrismaticCausalLMOutputWithPast]:
-        """Run a forward pass through the VLM, returning a PrismaticCausalLMOutputWithPast instance."""
+        """Run a forward pass through the VLM, returning a PrismaticCausalLMOutputWithPast instance.
+
+        GeoForesight (training only, default off):
+            future_token_embeds: [B, M, D] learnable future tokens.
+                - action_conditioned_future=False: appended after vision(+proprio) patches,
+                  i.e. before text/action tokens. Future-token positions in the multimodal
+                  sequence = [num_patches : num_patches + M] where num_patches counts
+                  BOS + vision patches + proprio.
+                - action_conditioned_future=True: appended at the very END of the sequence
+                  (after the stop token), so they causally attend to GT action tokens.
+                  Positions = [L - M : L].
+            future_read_mask: if False, action queries are blocked from attending to future
+                  tokens (default placement only). NOTE: requires attn_implementation="sdpa"
+                  (FlashAttention2 does not support custom additive masks).
+        """
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -625,8 +642,76 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
                 input_embeddings, projected_patch_embeddings, attention_mask
             )
 
+            # [GeoForesight] Insert future tokens (training only)
+            future_start = None
+            if future_token_embeds is not None and not action_conditioned_future:
+                # Default placement: right after vision(+proprio) patches, before text/action tokens
+                future_start = 1 + projected_patch_embeddings.shape[1]
+                multimodal_embeddings = torch.cat(
+                    [multimodal_embeddings[:, :future_start], future_token_embeds,
+                     multimodal_embeddings[:, future_start:]], dim=1
+                )
+                if multimodal_attention_mask is not None:
+                    future_mask = torch.ones(
+                        multimodal_attention_mask.shape[0], future_token_embeds.shape[1],
+                        dtype=multimodal_attention_mask.dtype, device=multimodal_attention_mask.device,
+                    )
+                    multimodal_attention_mask = torch.cat(
+                        [multimodal_attention_mask[:, :future_start], future_mask,
+                         multimodal_attention_mask[:, future_start:]], dim=1
+                    )
+            elif future_token_embeds is not None and action_conditioned_future:
+                # Action-conditioned placement: append at the very end (after stop token)
+                future_start = multimodal_embeddings.shape[1]
+                multimodal_embeddings = torch.cat([multimodal_embeddings, future_token_embeds], dim=1)
+                if multimodal_attention_mask is not None:
+                    future_mask = torch.ones(
+                        multimodal_attention_mask.shape[0], future_token_embeds.shape[1],
+                        dtype=multimodal_attention_mask.dtype, device=multimodal_attention_mask.device,
+                    )
+                    multimodal_attention_mask = torch.cat([multimodal_attention_mask, future_mask], dim=1)
+
+            # [GeoForesight] Optional read-mask: block action queries -> future tokens.
+            # Only meaningful for the default placement (in action-conditioned placement the
+            # future tokens come after actions, so causal masking already blocks this direction).
+            if (future_token_embeds is not None and not action_conditioned_future
+                    and not future_read_mask and multimodal_attention_mask is not None):
+                L = multimodal_embeddings.shape[1]
+                M = future_token_embeds.shape[1]
+                additive = torch.zeros(
+                    multimodal_attention_mask.shape[0], 1, L, L,
+                    dtype=multimodal_embeddings.dtype, device=multimodal_embeddings.device,
+                )
+                # A custom 4D mask must include causal and padding masking as well;
+                # replacing the 2D mask with only this block would disable causality.
+                neg_inf = torch.finfo(multimodal_embeddings.dtype).min
+                causal = torch.triu(
+                    torch.full((L, L), neg_inf, dtype=multimodal_embeddings.dtype,
+                               device=multimodal_embeddings.device),
+                    diagonal=1,
+                )
+                additive = additive + causal[None, None]
+                padding = (1.0 - multimodal_attention_mask.to(multimodal_embeddings.dtype)) * neg_inf
+                additive = additive + padding[:, None, None, :]
+                # Only action/stop queries need the extra future-token read block.
+                additive[:, :, L - (ACTION_DIM * NUM_ACTIONS_CHUNK + 1):, future_start:future_start + M] = \
+                    neg_inf
+                multimodal_attention_mask = additive  # requires sdpa/eager attention
+
             # Build labels for multimodal sequence if needed
             multimodal_labels = self._build_multimodal_labels(labels, projected_patch_embeddings)
+            if multimodal_labels is not None and future_token_embeds is not None:
+                future_labels = torch.full(
+                    (multimodal_labels.shape[0], future_token_embeds.shape[1]),
+                    fill_value=IGNORE_INDEX, dtype=multimodal_labels.dtype, device=multimodal_labels.device,
+                )
+                if action_conditioned_future:
+                    multimodal_labels = torch.cat([multimodal_labels, future_labels], dim=1)
+                else:
+                    multimodal_labels = torch.cat(
+                        [multimodal_labels[:, :future_start], future_labels,
+                         multimodal_labels[:, future_start:]], dim=1
+                    )
 
             # Dispatch to language model
             language_model_output = self.language_model(

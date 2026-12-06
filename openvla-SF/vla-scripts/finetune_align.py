@@ -68,6 +68,11 @@ from prismatic.vla.datasets.rlds.utils.data_utils import save_dataset_statistics
 from vggt.models.vggt import VGGT
 from vggt.utils.load_fn import preprocess_normed_images
 
+from geoforesight.cache_dataset import VggtCache
+from geoforesight.data_bridge import targets_from_batch
+from geoforesight.future_tokens import FutureTokens
+from geoforesight.geo_head import GeoHead, cosine_align_loss
+
 # Sane Defaults
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -87,6 +92,7 @@ class FinetuneConfig:
     # Algorithm and architecture
     align_loss_type: str = "cosine"                  # Loss function for alignment loss, "cosine"
     align_loss_coeff: float = 0.5                          # Coefficient for alignment loss (multiplied by align_loss)
+    use_current_sf: bool = True                      # Enable original online current-frame SF alignment; False = Geo-only
     use_l1_regression: bool = True                   # If True, trains continuous action head with L1 regression objective
     use_diffusion: bool = False                      # If True, trains continuous action head with diffusion modeling objective (DDIM)
     num_diffusion_steps_train: int = 50              # (When `diffusion==True`) Number of diffusion steps used for training
@@ -99,6 +105,19 @@ class FinetuneConfig:
     use_vlm_norm: bool = False                       # whether to use VLM normalization for the VLM output vision embeddings
     use_vggt_pe: bool = False                        # position embedding for vggt state before pooling
     gain_feat_1move: bool = True                     # whether to gain the VLA feature moved one position backward
+
+    # GeoForesight (future-geometry alignment; future_mode="off" disables the future branch)
+    future_mode: str = "off"                         # off | single (v4) | step (v5)
+    num_future_tokens: int = 32                      # M shared learnable future tokens
+    action_conditioned: bool = True                  # future tokens placed after GT action tokens (v4 default)
+    future_read_mask: bool = True                    # allow action->future attention (False requires sdpa attention)
+    align_layer_future: int = 24                     # VLA layer to slice future-token hidden states
+    future_loss_coeff: float = 0.5                   # coefficient for the future-geometry loss
+    residual_target: bool = True                     # align F_{t+k} - F_t instead of F_{t+k}
+    change_weighting: bool = True                    # per-patch pointmap-displacement weights w_p
+    future_horizon: int = 8                          # H; step mode supervises k = 1..H
+    vggt_cache_dir: str = ""                         # root of the offline VGGT cache (required if future_mode != off)
+    cache_grid: int = 8                              # spatial grid G of the cache (must match extraction)
 
     # Training configuration
     batch_size: int = 8                              # Batch size per device (total batch size = batch_size * num GPUs)
@@ -210,6 +229,14 @@ def load_checkpoint(module_name: str, path: str, step: int, device: str = "cpu")
         dict: PyTorch model state dictionary.
     """
     checkpoint_path = os.path.join(path, f"{module_name}--{step}_checkpoint.pt")
+    latest_path = os.path.join(path, f"{module_name}--latest_checkpoint.pt")
+    if not os.path.isfile(checkpoint_path) and os.path.isfile(latest_path):
+        checkpoint_path = latest_path
+    if not os.path.isfile(checkpoint_path):
+        raise FileNotFoundError(
+            f"Neither step checkpoint nor latest checkpoint exists for {module_name}: "
+            f"{checkpoint_path} ; {latest_path}"
+        )
     print(f"Loading checkpoint: {checkpoint_path}")
     state_dict = torch.load(checkpoint_path, weights_only=True, map_location=device)
     return remove_ddp_in_checkpoint(state_dict)
@@ -299,6 +326,7 @@ def run_forward_pass(
     action_tokenizer,
     device_id,
     align_loss_coeff,
+    use_current_sf,
     use_l1_regression,
     use_diffusion,
     use_proprio,
@@ -307,6 +335,7 @@ def run_forward_pass(
     num_images_in_input=2,
     compute_diffusion_l1=False,
     num_diffusion_steps_train=None,
+    geo=None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """
     Compute model forward pass and metrics for both training and validation.
@@ -350,6 +379,9 @@ def run_forward_pass(
         noise, noisy_actions, diffusion_timestep_embeddings = None, None, None
 
     # VLA forward pass
+    future_embeds = None
+    if geo is not None:
+        future_embeds = geo["future_tokens"](batch["input_ids"].shape[0], dtype=torch.bfloat16)
     with torch.autocast("cuda", dtype=torch.bfloat16):
         output: CausalLMOutputWithPast = vla(
             input_ids=batch["input_ids"].to(device_id),
@@ -363,6 +395,9 @@ def run_forward_pass(
             noisy_action_projector=noisy_action_projector if use_diffusion else None,
             diffusion_timestep_embeddings=diffusion_timestep_embeddings if use_diffusion else None,
             use_film=use_film,
+            future_token_embeds=future_embeds,
+            action_conditioned_future=geo["cfg"].action_conditioned if geo is not None else False,
+            future_read_mask=geo["cfg"].future_read_mask if geo is not None else True,
         )
 
     # Get action masks needed for logging
@@ -370,38 +405,77 @@ def run_forward_pass(
     current_action_mask = get_current_action_mask(ground_truth_token_ids)
     next_actions_mask = get_next_actions_mask(ground_truth_token_ids)
 
-    # vla hidden states
-    projected_embeddings = output.projector_features
-    vision_length = projected_embeddings.shape[-2] - 1 if use_proprio else projected_embeddings.shape[-2]
-    vla_hidden = output.hidden_states[layers_align[0]]  # 33 for total layers of VLA-7B
-    boi_ids = 2 if gain_feat_1move else 1
-    vision_hidden = vla_hidden[:, boi_ids: vision_length+boi_ids, :].clone()  # [bs, 512, 4096]
+    # Optional original SF branch. When disabled, do not run online VGGT or build its projector.
+    align_loss = None
+    if use_current_sf:
+        assert align_projector is not None and vggt is not None
+        projected_embeddings = output.projector_features
+        vision_length = projected_embeddings.shape[-2] - 1 if use_proprio else projected_embeddings.shape[-2]
+        vla_hidden = output.hidden_states[layers_align[0]]  # 33 for total layers of VLA-7B
+        boi_ids = 2 if gain_feat_1move else 1
+        vision_hidden = vla_hidden[:, boi_ids: vision_length+boi_ids, :].clone()  # [bs, 512, 4096]
 
-    # VGGT hidden states
-    vggt.eval()
-    unnorm_imgs = preprocess_normed_images(
-        batch['pixel_values'], processor.image_processor, num_images_in_input
-    ).to(device_id)
-    with torch.autocast("cuda", dtype=torch.bfloat16), torch.no_grad():
-        vggt_output = vggt(unnorm_imgs)
-    agg_vggt_hidden = vggt_output["features"][layers_align[1]]  # 24 for total layers of VGGT
-    patch_start_idx = vggt_output["patch_start_idx"]
-    original_img = vggt_output["images"]
-    vggt_hidden = agg_vggt_hidden[:, :, patch_start_idx:, :]
+        vggt.eval()
+        unnorm_imgs = preprocess_normed_images(
+            batch['pixel_values'], processor.image_processor, num_images_in_input
+        ).to(device_id)
+        with torch.autocast("cuda", dtype=torch.bfloat16), torch.no_grad():
+            vggt_output = vggt(unnorm_imgs)
+        agg_vggt_hidden = vggt_output["features"][layers_align[1]]  # 24 for total layers of VGGT
+        patch_start_idx = vggt_output["patch_start_idx"]
+        original_img = vggt_output["images"]
+        vggt_hidden = agg_vggt_hidden[:, :, patch_start_idx:, :]
 
-    # Resample VGGT hidden states to match the resolution of VLA hidden states
-    H, W = original_img.shape[-2:]
-    patch_h, patch_w = H // vggt.patch_size, W // vggt.patch_size
-    vggt_hidden = custom_pooling(vggt_hidden, (patch_h, patch_w), (H, W), vision_hidden, pooling_func, use_vggt_pe)
+        # Resample VGGT hidden states to match the resolution of VLA hidden states
+        H, W = original_img.shape[-2:]
+        patch_h, patch_w = H // vggt.patch_size, W // vggt.patch_size
+        vggt_hidden = custom_pooling(vggt_hidden, (patch_h, patch_w), (H, W), vision_hidden, pooling_func, use_vggt_pe)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            align_loss = align_projector(vision_hidden, vggt_hidden)
 
-    # calculate align loss
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        align_loss = align_projector(vision_hidden, vggt_hidden)
-    
+    # [GeoForesight] future-geometry loss + text/action region offsets
+    future_loss_value = None
+    if geo is not None:
+        cfg_g = geo["cfg"]
+        M = geo["M"]
+        hs_future = output.hidden_states[cfg_g.align_layer_future]
+        L_seq = hs_future.shape[1]
+        if cfg_g.action_conditioned:
+            future_h = hs_future[:, L_seq - M:L_seq]
+            text_start, text_end = num_patches, L_seq - M - 1
+        else:
+            # Multimodal layout is BOS + vision/proprio + future + text/actions.
+            # num_patches excludes BOS, hence the +1 for the future-token slice.
+            future_h = hs_future[:, num_patches + 1:num_patches + 1 + M]
+            text_start, text_end = num_patches + M, L_seq - 1
+
+        targets = targets_from_batch(
+            geo["cache"], batch, geo["suite"], cfg_g.future_horizon,
+            cfg_g.residual_target, cfg_g.change_weighting, device_id,
+        )
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            pred = geo["geo_head"](future_h)
+        if cfg_g.future_mode == "single":
+            future_loss_value = cosine_align_loss(
+                pred, targets["target"][:, -1], targets["w"][:, -1],
+                valid=targets["valid"][:, -1].unsqueeze(1),
+            )
+        else:
+            future_loss_value, horizon_loss = cosine_align_loss(
+                pred, targets["target"], targets["w"], targets["valid"],
+                return_per_step=True,
+            )
+            for k, value in enumerate(horizon_loss):
+                metrics[f"future_loss_k{k + 1}"] = value.item()
+        metrics["future_loss"] = future_loss_value.item()
+    else:
+        L_seq = output.hidden_states[-1].shape[1]
+        text_start, text_end = num_patches, L_seq - 1
+
     # Compute metrics for discrete action representation (next-token prediction)
     if not (use_l1_regression or use_diffusion):
         loss = output.loss
-        predicted_token_ids = output.logits[:, num_patches:-1].argmax(dim=2)
+        predicted_token_ids = output.logits[:, text_start:text_end].argmax(dim=2)
         curr_action_accuracy = compute_token_accuracy(
             predicted_token_ids, ground_truth_token_ids, mask=current_action_mask
         )
@@ -421,7 +495,6 @@ def run_forward_pass(
                 "curr_action_l1_loss": curr_action_l1_loss.item(),
                 "next_actions_accuracy": next_actions_accuracy.item(),
                 "next_actions_l1_loss": next_actions_l1_loss.item(),
-                "align_loss": align_loss.item(),
             }
         )
     # Compute metrics for continuous action representations (L1 regression | diffusion)
@@ -429,7 +502,7 @@ def run_forward_pass(
         # Get last layer hidden states
         last_hidden_states = output.hidden_states[-1]  # (B, seq_len, D)
         # Get hidden states for text portion of prompt+response (after the vision patches)
-        text_hidden_states = last_hidden_states[:, num_patches:-1]
+        text_hidden_states = last_hidden_states[:, text_start:text_end]
         # Get hidden states for action portion of response
         batch_size = batch["input_ids"].shape[0]
         actions_hidden_states = (
@@ -473,7 +546,6 @@ def run_forward_pass(
         metrics.update(
             {
                 "loss_value": loss.item(),  # Detached value for logging
-                "align_loss": align_loss.item(),
             }
         )
 
@@ -494,7 +566,13 @@ def run_forward_pass(
             )
 
     # Return both the loss tensor (with gradients) and the metrics dictionary (with detached values)
-    return loss + align_loss * align_loss_coeff, metrics
+    total_loss = loss
+    if align_loss is not None:
+        total_loss = total_loss + align_loss * align_loss_coeff
+        metrics["align_loss"] = align_loss.item()
+    if future_loss_value is not None:
+        total_loss = total_loss + future_loss_value * geo["cfg"].future_loss_coeff
+    return total_loss, metrics
 
 
 def run_diffusion_sampling(
@@ -639,6 +717,7 @@ def save_training_checkpoint(
     action_head,
     train_dataset,
     distributed_state,
+    geo=None,
 ) -> None:
     """
     Save all training checkpoints including model components, LoRA adapter, and dataset statistics.
@@ -655,6 +734,7 @@ def save_training_checkpoint(
         action_head (nn.Module): Action head module.
         train_dataset (RLDSDataset): Training dataset.
         distributed_state (PartialState): Distributed training state.
+        geo (dict): Optional GeoForesight modules and configuration.
 
     Returns:
         None.
@@ -693,8 +773,18 @@ def save_training_checkpoint(
             torch.save(
                 noisy_action_projector.state_dict(), checkpoint_dir / f"noisy_action_projector--{checkpoint_name_suffix}"
             )
-        if cfg.align_loss_type in ['cosine'] and align_projector is not None:
+        if cfg.use_current_sf and cfg.align_loss_type in ['cosine'] and align_projector is not None:
             torch.save(align_projector.state_dict(), checkpoint_dir / f"align_projector--{checkpoint_name_suffix}")
+        if geo is not None:
+            # Auxiliary modules are needed only to resume training; policy evaluation does not load them.
+            torch.save(
+                geo["future_tokens"].module.state_dict(),
+                checkpoint_dir / f"future_tokens--{checkpoint_name_suffix}",
+            )
+            torch.save(
+                geo["geo_head"].module.state_dict(),
+                checkpoint_dir / f"geo_head--{checkpoint_name_suffix}",
+            )
         if (cfg.use_l1_regression or cfg.use_diffusion) and action_head is not None:
             torch.save(action_head.state_dict(), checkpoint_dir / f"action_head--{checkpoint_name_suffix}")
 
@@ -729,6 +819,9 @@ def run_validation(
     action_head,
     noisy_action_projector,
     proprio_projector,
+    align_projector,
+    vggt,
+    processor,
     val_dataloader,
     action_tokenizer,
     device_id,
@@ -738,26 +831,7 @@ def run_validation(
     distributed_state,
     val_time_limit,
 ) -> None:
-    """
-    Compute validation set metrics for logging.
-
-    Args:
-        vla (OpenVLAForActionPrediction): Vision-language-action policy.
-        action_head (nn.Module): Action head module.
-        noisy_action_projector (nn.Module): Noisy action projector module (only used for diffusion).
-        proprio_projector (nn.Module): Proprioceptive state projector module.
-        val_dataloader (DataLoader): Validation data loader.
-        action_tokenizer (ActionTokenizer): Action tokenizer.
-        device_id (str): Device ID.
-        cfg (FinetuneConfig): Training configuration.
-        num_patches (int): Number of vision patches.
-        log_step (int): Current logging step.
-        distributed_state (PartialState): Distributed training state.
-        val_time_limit (int): Time limit for computing validation metrics.
-
-    Returns:
-        None.
-    """
+    """Compute validation metrics with the policy-only objective (no future head)."""
     val_start_time = time.time()
     vla.eval()
     val_batches_count = 0
@@ -773,16 +847,27 @@ def run_validation(
                 action_head=action_head,
                 noisy_action_projector=noisy_action_projector,
                 proprio_projector=proprio_projector,
+                align_projector=align_projector,
+                vggt=vggt,
+                pooling_func=cfg.pooling_func,
+                layers_align=(cfg.vla_layers_align, cfg.vggt_layers_align),
+                use_vggt_pe=cfg.use_vggt_pe,
+                gain_feat_1move=cfg.gain_feat_1move,
+                processor=processor,
                 batch=batch,
                 action_tokenizer=action_tokenizer,
                 device_id=device_id,
+                align_loss_coeff=cfg.align_loss_coeff,
+                use_current_sf=cfg.use_current_sf,
                 use_l1_regression=cfg.use_l1_regression,
                 use_diffusion=cfg.use_diffusion,
                 use_proprio=cfg.use_proprio,
                 use_film=cfg.use_film,
                 num_patches=num_patches,
+                num_images_in_input=cfg.num_images_in_input,
                 compute_diffusion_l1=True,
                 num_diffusion_steps_train=cfg.num_diffusion_steps_train if cfg.use_diffusion else None,
+                geo=None,
             )
 
             # Add the loss value to the metrics
@@ -933,24 +1018,58 @@ def finetune(cfg: FinetuneConfig) -> None:
     # Wrap VLA with DDP
     vla = wrap_ddp(vla, device_id, find_unused=True)
 
-    # load VGGT in val mode to only utilize its feature extractor
-    vggt_model = VGGT(
-        enable_camera=False,
-        enable_point=False,
-        enable_depth=False,
-        enable_track=False,
-        feature_only=True,
-    )
-    vggt_model.load_state_dict(torch.load(cfg.vggt_path), strict=False)
-    vggt_model = vggt_model.to(device_id)
+    # Original SF is optional: Geo-only runs neither load VGGT nor create AlignProjector.
+    vggt_model = None
+    align_projector = None
+    if cfg.use_current_sf:
+        vggt_model = VGGT(
+            enable_camera=False,
+            enable_point=False,
+            enable_depth=False,
+            enable_track=False,
+            feature_only=True,
+        )
+        vggt_model.load_state_dict(torch.load(cfg.vggt_path), strict=False)
+        vggt_model = vggt_model.to(device_id)
+        align_projector = init_module(
+            AlignProjector, "align_projector", cfg, device_id,
+            {"llm_dim": vla.module.llm_dim,
+             "vggt_dim": vggt_model.embed_dim,
+             "align_loss_type": cfg.align_loss_type,
+             "use_vlm_norm": cfg.use_vlm_norm,}
+        )
 
-    align_projector = init_module(
-        AlignProjector, "align_projector", cfg, device_id,
-        {"llm_dim": vla.module.llm_dim,
-         "vggt_dim": vggt_model.embed_dim,
-         "align_loss_type": cfg.align_loss_type,
-         "use_vlm_norm": cfg.use_vlm_norm,}
-    )
+    # [GeoForesight] Instantiate future tokens + GeoHead + VGGT cache (training only)
+    geo = None
+    if cfg.future_mode != "off":
+        assert cfg.future_mode in ("single", "step")
+        assert cfg.vggt_cache_dir, "future_mode != off requires --vggt_cache_dir"
+        assert cfg.num_future_tokens > 0 and 0 < cfg.future_horizon <= NUM_ACTIONS_CHUNK
+        assert cfg.num_images_in_input == 2, "the VGGT cache contains agentview + wrist views"
+        assert not cfg.use_diffusion, "GeoForesight currently supports the L1 action path only"
+        future_tokens = FutureTokens(cfg.num_future_tokens, vla.module.llm_dim).to(device_id)
+        geo_head = GeoHead(
+            llm_dim=vla.module.llm_dim,
+            grid=cfg.cache_grid,
+            num_tokens=cfg.num_future_tokens,
+            horizon=cfg.future_horizon,
+            mode=cfg.future_mode,
+            num_views=2,
+        ).to(device_id)
+        if cfg.resume:
+            future_tokens.load_state_dict(load_checkpoint("future_tokens", cfg.vla_path, cfg.resume_step))
+            geo_head.load_state_dict(load_checkpoint("geo_head", cfg.vla_path, cfg.resume_step))
+        # DDP-wrap so gradients are synced across ranks (plain modules would diverge).
+        future_tokens = DDP(future_tokens, device_ids=[device_id])
+        geo_head = DDP(geo_head, device_ids=[device_id])
+        geo = {
+            "cfg": cfg,
+            "suite": cfg.dataset_name.replace("_no_noops", ""),
+            "M": cfg.num_future_tokens,
+            "future_tokens": future_tokens,
+            "geo_head": geo_head,
+            "cache": VggtCache(cfg.vggt_cache_dir),
+        }
 
     # If applicable, instantiate proprio projector
     if cfg.use_proprio:
@@ -1005,12 +1124,15 @@ def finetune(cfg: FinetuneConfig) -> None:
     trainable_params = [param for param in vla.parameters() if param.requires_grad]
     if cfg.use_l1_regression or cfg.use_diffusion:
         trainable_params += [param for param in action_head.parameters() if param.requires_grad]
-    if cfg.align_loss_type in ["cosine"]:
+    if cfg.use_current_sf and cfg.align_loss_type in ["cosine"]:
         trainable_params += [param for param in align_projector.parameters() if param.requires_grad]
     if cfg.use_diffusion:
         trainable_params += [param for param in noisy_action_projector.parameters() if param.requires_grad]
     if cfg.use_proprio:
         trainable_params += [param for param in proprio_projector.parameters() if param.requires_grad]
+    if geo is not None:
+        trainable_params += [p for p in geo["future_tokens"].parameters() if p.requires_grad]
+        trainable_params += [p for p in geo["geo_head"].parameters() if p.requires_grad]
     print(f"# total trainable params: {sum(p.numel() for p in trainable_params)}")
     optimizer = AdamW(trainable_params, lr=cfg.learning_rate)
 
@@ -1071,6 +1193,7 @@ def finetune(cfg: FinetuneConfig) -> None:
         resize_resolution=tuple(vla.module.config.image_sizes),
         shuffle_buffer_size=cfg.shuffle_buffer_size,
         image_aug=cfg.image_aug,
+        preserve_cache_metadata=cfg.future_mode != "off",
     )
     if cfg.use_val_set:
         val_dataset = RLDSDataset(
@@ -1116,7 +1239,13 @@ def finetune(cfg: FinetuneConfig) -> None:
         "next_actions_accuracy": deque(maxlen=cfg.grad_accumulation_steps),
         "next_actions_l1_loss": deque(maxlen=cfg.grad_accumulation_steps),
         "align_loss": deque(maxlen=cfg.grad_accumulation_steps),
+        "future_loss": deque(maxlen=cfg.grad_accumulation_steps),
     }
+    if cfg.future_mode == "step":
+        recent_metrics.update({
+            f"future_loss_k{k + 1}": deque(maxlen=cfg.grad_accumulation_steps)
+            for k in range(cfg.future_horizon)
+        })
 
     # Start training
     with tqdm.tqdm(total=cfg.max_steps, leave=False) as progress:
@@ -1130,7 +1259,7 @@ def finetune(cfg: FinetuneConfig) -> None:
                 action_head=action_head,
                 noisy_action_projector=noisy_action_projector if cfg.use_diffusion else None,
                 proprio_projector=proprio_projector if cfg.use_proprio else None,
-                align_projector=align_projector if cfg.align_loss_type in ["cosine"] else None,
+                align_projector=align_projector if cfg.use_current_sf and cfg.align_loss_type in ["cosine"] else None,
                 vggt=vggt_model,
                 pooling_func=cfg.pooling_func,
                 layers_align=(cfg.vla_layers_align, cfg.vggt_layers_align),
@@ -1141,6 +1270,7 @@ def finetune(cfg: FinetuneConfig) -> None:
                 action_tokenizer=action_tokenizer,
                 device_id=device_id,
                 align_loss_coeff=cfg.align_loss_coeff,
+                use_current_sf=cfg.use_current_sf,
                 use_l1_regression=cfg.use_l1_regression,
                 use_diffusion=cfg.use_diffusion,
                 use_proprio=cfg.use_proprio,
@@ -1149,6 +1279,7 @@ def finetune(cfg: FinetuneConfig) -> None:
                 num_images_in_input=cfg.num_images_in_input,
                 compute_diffusion_l1=compute_diffusion_l1,
                 num_diffusion_steps_train=cfg.num_diffusion_steps_train if cfg.use_diffusion else None,
+                geo=geo,
             )
 
             # Normalize loss to account for gradient accumulation
@@ -1191,14 +1322,18 @@ def finetune(cfg: FinetuneConfig) -> None:
                 )
 
             # Optimizer and LR scheduler step
-            if (batch_idx + 1) % cfg.grad_accumulation_steps == 0:
+            is_optimizer_step = (batch_idx + 1) % cfg.grad_accumulation_steps == 0
+            if is_optimizer_step:
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
                 progress.update()
 
+            # Checkpoint, validation and stopping must run only after the optimizer step.
+            # Otherwise grad accumulation saves duplicate checkpoints and can stop before
+            # the final accumulated gradients have been applied.
             # Save model checkpoint: either keep latest checkpoint only or all checkpoints
-            if gradient_step_idx > 0 and log_step % cfg.save_freq == 0:
+            if is_optimizer_step and gradient_step_idx > 0 and log_step % cfg.save_freq == 0:
                 torch.cuda.empty_cache()
                 save_training_checkpoint(
                     cfg=cfg,
@@ -1208,20 +1343,23 @@ def finetune(cfg: FinetuneConfig) -> None:
                     processor=processor,
                     proprio_projector=proprio_projector if cfg.use_proprio else None,
                     noisy_action_projector=noisy_action_projector if cfg.use_diffusion else None,
-                    align_projector=align_projector if cfg.align_loss_type in ["cosine"] else None,
+                    align_projector=align_projector if cfg.use_current_sf and cfg.align_loss_type in ["cosine"] else None,
                     action_head=action_head if (cfg.use_l1_regression or cfg.use_diffusion) else None,
                     train_dataset=train_dataset,
                     distributed_state=distributed_state,
+                    geo=geo,
                 )
 
             # Test model on validation set
-            if cfg.use_val_set and log_step > 0 and log_step % cfg.val_freq == 0:
+            if is_optimizer_step and cfg.use_val_set and log_step > 0 and log_step % cfg.val_freq == 0:
                 run_validation(
                     vla=vla,
                     action_head=action_head,
                     noisy_action_projector=noisy_action_projector if cfg.use_diffusion else None,
-                    align_projector=align_projector if cfg.align_loss_type in ["cosine"] else None,
+                    align_projector=align_projector if cfg.use_current_sf and cfg.align_loss_type in ["cosine"] else None,
                     proprio_projector=proprio_projector if cfg.use_proprio else None,
+                    vggt=vggt_model,
+                    processor=processor,
                     val_dataloader=val_dataloader,
                     action_tokenizer=action_tokenizer,
                     device_id=device_id,
@@ -1235,7 +1373,7 @@ def finetune(cfg: FinetuneConfig) -> None:
                 vla.train()
 
             # Stop training when max_steps is reached
-            if log_step == cfg.max_steps:
+            if is_optimizer_step and log_step == cfg.max_steps:
                 print(f"Max step {cfg.max_steps} reached! Stopping training...")
                 break
 
