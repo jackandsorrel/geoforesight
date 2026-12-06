@@ -1,3 +1,15 @@
+# GeoForesight
+
+Action-conditioned future-geometry alignment for OpenVLA, built on Spatial Forcing.
+
+- [Method and implementation notes](docs/geoforesight.md)
+- [Server runbook](docs/runbook.md)
+- Base: [Spatial Forcing](https://github.com/OpenHelix-Team/Spatial-Forcing)
+
+> Status: active research development. Static checks and NumPy cache tests have passed locally; real-data GPU validation is still required.
+
+---
+
 # Spatial Forcing: Implicit Spatial Representation Alignment for Vision-language-action Model
 <div align="center">
 
