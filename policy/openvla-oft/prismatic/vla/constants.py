@@ -2,7 +2,7 @@
 Important constants for VLA training and evaluation.
 
 Attempts to automatically identify the correct constants to set based on the Python command used to launch
-training or evaluation. If it is unclear, defaults to using the LIBERO simulation benchmark constants.
+training or evaluation. Defaults to the RoboTwin/ALOHA constants.
 """
 import sys
 from enum import Enum
@@ -51,13 +51,13 @@ def detect_robot_platform():
 
     if "libero" in cmd_args:
         return "LIBERO"
-    elif "aloha" in cmd_args:
+    elif "aloha" in cmd_args or "robotwin" in cmd_args:
         return "ALOHA"
     elif "bridge" in cmd_args:
         return "BRIDGE"
     else:
-        # Default to LIBERO if unclear
-        return "LIBERO"
+        # RoboTwin uses the ALOHA action/state layout by default
+        return "ALOHA"
 
 
 # Determine which robot platform to use

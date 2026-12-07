@@ -21,7 +21,7 @@ class InferenceConfig:
     use_proprio: bool = True
     load_in_8bit: bool = False
     load_in_4bit: bool = False
-    num_images_in_input: int = 3
+    num_images_in_input: int = 1
     center_crop: bool = True
     unnorm_key: str = ""
     num_open_loop_steps: int = NUM_ACTIONS_CHUNK
@@ -29,13 +29,15 @@ class InferenceConfig:
 
 
 def encode_obs(obs: dict) -> dict:
-    return {
+    encoded = {
         "full_image": obs["observation"]["head_camera"]["rgb"],
-        "left_wrist_image": obs["observation"]["left_camera"]["rgb"],
-        "right_wrist_image": obs["observation"]["right_camera"]["rgb"],
         "state": obs["joint_action"]["vector"],
         "instruction": obs["language"],
     }
+    for key, camera in (("left_wrist_image", "left_camera"), ("right_wrist_image", "right_camera")):
+        if camera in obs["observation"]:
+            encoded[key] = obs["observation"][camera]["rgb"]
+    return encoded
 
 
 class Model:
@@ -76,7 +78,7 @@ def get_model(usr_args: dict):
         "use_proprio": usr_args.get("use_proprio", True),
         "load_in_8bit": usr_args.get("load_in_8bit", False),
         "load_in_4bit": usr_args.get("load_in_4bit", False),
-        "num_images_in_input": usr_args.get("num_images_in_input", 3),
+        "num_images_in_input": usr_args.get("num_images_in_input", 1),
         "center_crop": usr_args.get("center_crop", True),
         "unnorm_key": usr_args["unnorm_key"],
         "num_open_loop_steps": usr_args.get("num_open_loop_steps", NUM_ACTIONS_CHUNK),
