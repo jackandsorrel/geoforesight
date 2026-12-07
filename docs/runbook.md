@@ -1,597 +1,802 @@
-# GeoForesight v4/v5 服务器执行手册
+# RoboTwin + OpenVLA-OFT/SF/GeoForesight 实验执行手册
 
-> 给负责跑实验的同学：目标是 **4×NVIDIA L40 48 GB**，先完成 LIBERO-Spatial 的 v4/v5 冒烟，再决定正式训练。
+> 面向接手实验的同学。本文合并当前代码协议、环境/数据准备、训练与验证命令、已有结果和排错记录。
 >
-> 当前代码只做过本机语法检查和 NumPy 单元测试，**没有做过真实数据/GPU 冒烟**。请严格按本文顺序执行，不要直接排 150k 长训。
-
-## 0. 最终要跑的两组实验
-
-| 实验 | 核心配置 | 监督目标 | 开发期 | 正式实验 |
-|---|---|---|---|---|
-| v4 | `future_mode=single` | 只监督 `t+8` | 先 2 step 冒烟，再 100–500 step 观察 | 50k 开发版；150k 需确认后启动 |
-| v5 | `future_mode=step` | 同时监督 `t+1 ... t+8` | 同上 | 同上 |
-
-首轮两组均设置 `use_current_sf=False`，**不运行原 SF 当前帧在线 VGGT 对齐**。两组使用 32 个动作条件化 future tokens、最轻量线性 GeoHead、`H=8`、future loss 系数 0.5、VLA 第 24 层、`8×8` 缓存网格、残差目标和变化加权。
-
-**v4 与 v5 除了 `--future_mode` 和 run ID 外，其他参数必须一致。**
+> **当前正式协议：第三人称单视角 + 14 维 proprio；v4/v5 的 future loss 系数为 0.25。**
+>
+> 当前代码已有本地提交，但尚未 push。新协议已通过静态检查和 10 个单元测试；由于 GPU 随后被回收，`proprio=True + future=0.25` 的真实 GPU 复验尚未完成。旧的无 proprio、future=0.5 smoke 只能证明工程链路可运行，不能当作新协议正式结果。
 
 ---
 
-## 1. 服务器与磁盘
+## 0. 先确认实验定义
 
-### 1.1 硬件/系统
+### 0.1 六任务
 
-- GPU：4×L40 48 GB。
-- Linux，建议 Ubuntu 20.04/22.04；NVIDIA 驱动 >= 535，CUDA 12.1 工具链。
-- 内存建议 >= 256 GB；数据盘应使用 SSD。
-- 需要访问 Hugging Face；国内服务器可使用镜像，但必须先确认数据集和权重完整。
+- `beat_block_hammer`
+- `click_alarmclock`
+- `lift_pot`
+- `place_fan`
+- `place_phone_stand`
+- `stack_bowls_two`
 
-原 SF 文档记录：每卡 batch 8 约需 74 GB 显存、batch 1 约需 30 GB。因此本文**不使用每卡 batch 8**。默认每卡 batch 2、梯度累积 8：
+每个任务单独训练、单独保存 checkpoint、分别评测，不训练一个六任务混合 checkpoint。
+
+### 0.2 数据与训练协议
+
+- 每任务使用官方 50 条 clean demos，不把 randomized demos 用于训练。
+- 第三人称单视角 + 语言指令 + 14 维 proprio，不使用 wrist 图像。
+- 25 步、14 维 action chunk。
+- 默认 global batch 8：4 卡 × 每卡 batch 1 × 梯度累积 2。
+- 正式目标约 100k steps。
+- Easy/clean 与 Hard/randomized 是两种评测设置，不是两套训练数据混合。
+
+论文依据：[JEPA-VLA 第 4.2 节](https://arxiv.org/html/2602.11832v1#S4.SS2)明确写到 RoboTwin2.0 使用官方 50 clean trajectories、batch size 8、约 100k steps。单视角有明确依据；proprio 按当前实验决定开启。
+
+### 0.3 四个方法的差异
+
+| 方法 | current-frame SF | future 分支 | loss 权重 |
+|---|---|---|---|
+| OFT | 关闭 | 关闭 | 仅 action L1；align 系数 0 |
+| 原版 SF | 在线开启 | 关闭 | action + `0.5 × align` |
+| v4 | 默认关闭 | `single`，只监督 `t+8` | action + `0.25 × future` |
+| v5 | 默认关闭 | `step`，监督 `t+1...t+8` | action + `0.25 × future` |
+
+v4/v5 均使用单视角 16 个 action-conditioned future tokens、VLA 第 24 层、`8×8` 缓存网格、残差目标和 change weighting。
+
+**对照实验必须保持数据、步数、global batch、相机、proprio 和 action chunk 一致。**
+
+### 0.4 当前 50 demos 的实际划分
+
+当前训练器没有原生 val split 时，会把最后 8 条留作 validation：
 
 ```text
-global batch = 4 GPUs × 2 samples/GPU × 8 accumulation = 64
+50 demos = 42 条训练 + 8 条 validation
 ```
 
-若 OOM，改为每卡 batch 1、梯度累积 16，仍保持 global batch 64。
-
-### 1.2 磁盘估算
-
-grid 8、双视角、int8 feature + fp16 pointmap 的理论缓存量约为：
-
-```text
-每帧 ≈ 2×8×8×2048×1 B + 2×8×8×3×2 B + 少量 scale ≈ 263 KB
-每 100,000 帧 ≈ 26.3 GB（不含文件系统和小文件开销）
-fp16 feature 约为 int8 的 2 倍；grid 16 约为 grid 8 的 4 倍
-```
-
-全量 LIBERO 的实际缓存大小取决于 no_noops 后的总帧数，**不要在提取前把某个固定 GB 数当成实测值**。规划时可按以下保守余量准备：
-
-| 内容 | 建议预留（估算，不是实测） |
-|---|---:|
-| 代码、conda/pip 环境、基础模型 | 40–70 GB |
-| 原始 + regenerated HDF5 | 40–80 GB |
-| 官方 modified RLDS | 约 10 GB，另留解压/缓存余量 |
-| 四套件 grid8/int8 VGGT 缓存 | 60–150 GB，最终以 `verify_cache.py` 输出为准 |
-| v4/v5 checkpoint、日志、评测视频 | 60–150 GB |
-
-**建议：单套件开发至少 250 GB 空闲；四套件正式实验至少 500 GB，1 TB 更稳妥。**使用 `save_latest_checkpoint_only=True` 控制 checkpoint 占用。
+因此“每任务 50 clean”是数据来源协议，**当前 smoke 并非 50 条全部用于梯度训练**。如果正式实验要求 50 条全部训练，需要先确定独立 validation 来源，再修改划分策略；不要无意识地按 42 条完成正式对比。
 
 ---
 
-## 2. 代码与环境
+## 1. 代码、硬件与存储
 
-### 2.1 获取修改版代码
+### 1.1 获取完整代码
 
-需要拿到包含 `geoforesight/` 的**修改版整个 `Spatial-Forcing` 目录**，不能只复制训练脚本。检查：
+当前相关提交：
 
-```bash
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-ls geoforesight/{cache_dataset.py,extract_vggt_cache.py,build_rlds_index.py,verify_cache.py}
-git status --short
+```text
+主项目：4671aa3 feat: add RoboTwin OpenVLA training pipeline
+RoboTwin：a07dff4 feat: align RoboTwin OFT deployment protocol
 ```
 
-LIBERO 单独放置：
+两个提交都只在本地，**其他机器不能仅凭公开仓库 checkout 到这些内容**。需要交付：
+
+- 完整的 `geoforesight/` 工作目录，包含 `robotwin/third_party/RoboTwin` 及其 `.git`；或
+- 主项目与 RoboTwin 各自的 bundle/patch。
+
+主项目路径：
 
 ```bash
-cd ~/geoforesight
-git clone https://github.com/Lifelong-Robot-Learning/LIBERO.git
+export ROOT=/root/rivermind-data
+export PROJECT=$ROOT/geoforesight/robotwin
+export ENV=$ROOT/envs/robotwin-oft
+export PY=$ENV/bin/python
+cd "$PROJECT"
 ```
 
-### 2.2 创建 conda 环境
+当前脚本把 `ROOT` 固定为 `/root/rivermind-data`。如需迁移路径，必须统一修改脚本，不能只移动一部分文件。
 
-```bash
-conda create -n sf python=3.10 -y
-conda activate sf
+目录说明：
 
-pip3 install torch==2.2.0 torchvision==0.17.0 torchaudio==2.2.0 \
-  --index-url https://download.pytorch.org/whl/cu121
-pip3 install robosuite==1.4.0
-
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-pip install -e .
-
-pip install packaging ninja
-pip install "flash-attn==2.5.5" --no-build-isolation
-
-cd ~/geoforesight/LIBERO
-pip install -e .
-pip install -r ~/geoforesight/Spatial-Forcing/openvla-SF/experiments/robot/libero/libero_requirements.txt
+```text
+robotwin/
+├── third_party/RoboTwin       # 官方 stable_2.0 + 本地部署适配
+├── src/openvla_sf             # 训练、RLDS、VGGT、GeoHead、测试
+├── scripts                    # 环境、数据、缓存、训练、评测入口
+├── configs                    # 六任务协议与单任务配置
+├── docs                       # 协议和迁移说明
+├── data                       # RLDS、VGGT 缓存，不入 Git
+├── runs                       # checkpoint，不入 Git
+├── logs                       # 日志，不入 Git
+└── checkpoints                # 下载权重，不入 Git
 ```
 
-不要在本步骤升级 PyTorch/Transformers 来解决其他报错；先把完整报错发回。
+### 1.2 已验证硬件环境
 
-### 2.3 环境自检
+- 4×NVIDIA L20，sm_89，每卡约 46GB；不是原先预期的 L40。
+- PyTorch 2.2.0 + CUDA 12.1。
+- 编译容器内存上限为 16GB，因此 CUDA 扩展必须低并发编译。
+- 训练时四卡各约 37GB 显存，能放入当前 46GB L20。
 
-```bash
-conda activate sf
-python -c "import torch, transformers, peft, h5py; print('torch', torch.__version__); print('cuda', torch.cuda.is_available())"
-python -c "import flash_attn; print('flash-attn OK')"
-python -c "import robosuite; print('robosuite', robosuite.__version__)"
-python -c "import tensorflow as tf, tensorflow_datasets as tfds, dlimp; print('RLDS deps OK')"
-nvidia-smi
+### 1.3 存储规划
 
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-python -m unittest geoforesight.tests.test_cache geoforesight.tests.test_geo_head
+参考实测：
+
+- OpenVLA-7B：约 15GB。
+- VGGT：约 4.7GB。
+- 六任务 RLDS：约 2.43GB。
+- RoboTwin assets 解压后：约 16GB。
+- `beat_block_hammer` 单视角 VGGT 缓存：约 714MB、50 episodes、5682 frames。
+- 每个 merged run：实测约 19GB。
+
+估算：
+
+```text
+六任务单方法 merged：约 114GB
+六任务四方法 merged：约 456GB
 ```
 
-预期 PyTorch 为 2.2.0、robosuite 为 1.4.0，且 `torch.cuda.is_available()` 为 True。单元测试应显示 `Ran 5 tests` 和 `OK`，其中 GeoHead 的 v4/v5 形状、2×2 展开和反向传播必须全部通过。
-
-### 2.4 LIBERO 非交互配置
-
-```bash
-mkdir -p ~/.libero
-cat > ~/.libero/config.yaml <<'EOF'
-benchmark_root: ~/geoforesight/LIBERO/libero
-datasets: ~/geoforesight/LIBERO/libero/datasets
-bddl_files: ~/geoforesight/LIBERO/libero/bddl_files
-init_files: ~/geoforesight/LIBERO/libero/init_files
-EOF
-
-cat >> ~/.bashrc <<'EOF'
-export LIBERO_CONFIG_PATH=$HOME/.libero/config.yaml
-export MUJOCO_GL=egl
-export PYOPENGL_PLATFORM=egl
-export MUJOCO_EGL_DEVICE_ID=0
-EOF
-source ~/.bashrc
-```
-
-若 EGL 确实不可用，再尝试 `export MUJOCO_GL=osmesa`；不要在不报错时随意切换渲染后端。
+**不要无计划保留全部 merged 权重。** 当前磁盘剩余约 101GB，不足以保存六任务单方法的全部 merged run。正式实验前必须确定“保留组件、按需 merged、评测后清理”的策略。
 
 ---
 
-## 3. 数据：必须分清两套存储
+## 2. 网络、代理与 WandB
 
-### 3.1 A. 官方 modified RLDS：训练输入
+所有下载、缓存、日志和模型写入都保留在 `/root/rivermind-data`。
 
-放在 `~/geoforesight/rlds`：
-
-```bash
-mkdir -p ~/geoforesight
-git lfs install
-git clone https://huggingface.co/datasets/openvla/modified_libero_rlds ~/geoforesight/rlds
-```
-
-确认至少存在：
-
-```text
-~/geoforesight/rlds/libero_spatial_no_noops/
-~/geoforesight/rlds/libero_object_no_noops/
-~/geoforesight/rlds/libero_goal_no_noops/
-~/geoforesight/rlds/libero_10_no_noops/
-```
-
-训练参数必须是：
-
-```text
---data_root_dir ~/geoforesight/rlds
---dataset_name libero_spatial_no_noops
-```
-
-**不要把 `data_root_dir` 指向 LIBERO HDF5 目录。**
-
-### 3.2 B. 原始及 regenerated HDF5：VGGT 缓存来源
-
-下载原始 LIBERO 数据：
+如果服务器访问 Hugging Face、GitHub 或 WandB 受限，可使用本地 Mihomo。先由负责人提供可用的 `config.yaml`，不要把订阅 URL、API key 或代理配置提交到 Git。
 
 ```bash
-cd ~/geoforesight/LIBERO
-python benchmark_scripts/download_libero_datasets.py --datasets libero_spatial
-python benchmark_scripts/download_libero_datasets.py --datasets libero_object
-python benchmark_scripts/download_libero_datasets.py --datasets libero_goal
-python benchmark_scripts/download_libero_datasets.py --datasets libero_10
+cd "$ROOT/clash"
+./mihomo -d . > "$ROOT/logs/mihomo.log" 2>&1 &
+
+export http_proxy=http://127.0.0.1:7890
+export https_proxy=http://127.0.0.1:7890
+export HTTP_PROXY=http://127.0.0.1:7890
+export HTTPS_PROXY=http://127.0.0.1:7890
+export NO_PROXY=127.0.0.1,localhost
 ```
 
-如当前 LIBERO 下载脚本参数不同，以该脚本的 `--help` 为准，不要改动数据内容。
-
-对每个套件生成与 RLDS 对齐的 no_noops HDF5：
+WandB：
 
 ```bash
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-for SUITE in libero_spatial libero_object libero_goal libero_10; do
-  python experiments/robot/libero/regenerate_libero_dataset.py \
-    --libero_task_suite "$SUITE" \
-    --libero_raw_data_dir "$HOME/geoforesight/LIBERO/libero/datasets/$SUITE" \
-    --libero_target_dir "$HOME/geoforesight/LIBERO/libero/datasets/${SUITE}_no_noops"
-done
+export HOME="$ROOT/home"
+export WANDB_DIR="$PROJECT/logs/wandb"
+export WANDB_CONFIG_DIR="$ROOT/config/wandb"
+export WANDB_CACHE_DIR="$ROOT/cache/wandb"
+export WANDB_ENTITY=sacara
+export WANDB_API_KEY=<向负责人获取，不要写入文档或 Git>
+
+mkdir -p "$WANDB_DIR" "$WANDB_CONFIG_DIR" "$WANDB_CACHE_DIR"
+"$PY" -m wandb login --relogin "$WANDB_API_KEY"
 ```
 
-注意：目标目录已存在时，官方脚本可能询问是否覆盖。不要对已经确认可用的数据重复覆盖。
-
-最终目录：
-
-```text
-~/geoforesight/LIBERO/libero/datasets/
-├── libero_spatial/                 # 原始 HDF5，评测/重生成需要
-├── libero_spatial_no_noops/        # 缓存提取使用
-├── libero_object/
-├── libero_object_no_noops/
-├── libero_goal/
-├── libero_goal_no_noops/
-├── libero_10/
-└── libero_10_no_noops/
-```
+WandB 直连曾返回 403，使用代理后认证成功。若遇到 403，先检查网络，不要直接改成 offline。
 
 ---
 
-## 4. 模型 checkpoint
+## 3. 环境准备
+
+### 3.1 创建 OpenVLA-OFT 环境
+
+确认 `conda` 可用；当前机器为 `/opt/conda/bin/conda`。
 
 ```bash
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-mkdir -p official_ckpts hf_cache
-export HF_HOME=$HOME/geoforesight/Spatial-Forcing/openvla-SF/hf_cache
+cd "$PROJECT"
+export CONDA=/opt/conda/bin/conda
+bash scripts/prepare_oft_env.sh
 ```
 
-需要：
+该脚本创建 Python 3.10 环境并安装 PyTorch、OpenVLA-OFT 和 RLDS 依赖。
 
-1. OpenVLA 基座：训练命令中的 `--vla_path openvla/openvla-7b` 会自动下载；也可改成本地完整 checkpoint。
-2. VGGT 教师：从 Hugging Face `facebook/VGGT-1B` 下载 `model.pt`，保存为：
-   `~/geoforesight/Spatial-Forcing/openvla-SF/official_ckpts/vggt_model.pt`。
-3. SF 官方 LIBERO checkpoint：用于 B1 基线评测，不作为 v4/v5 的初始化权重。
+它还需要本地 flash-attn wheel：
+
+```text
+/root/rivermind-data/cache/wheels/
+flash_attn-2.5.5+cu122torch2.2cxx11abiFALSE-cp310-cp310-linux_x86_64.whl
+```
+
+如果迁移到新机器，必须提供与该文件名完全匹配的 wheel，不要随意换成不兼容版本。
+
+### 3.2 安装仿真运行时和 assets
+
+```bash
+cd "$PROJECT"
+export CONDA=/opt/conda/bin/conda
+export MAX_JOBS=1
+bash scripts/prepare_robotwin_runtime.sh
+```
+
+该脚本完成：
+
+- RoboTwin Python requirements。
+- PyTorch3D stable。
+- cuRobo v0.7.8。
+- 独立 CUDA 12.1 工具链。
+- `warp-lang==1.12.0`、`setuptools==69.5.1`。
+- RoboTwin assets 下载与解压。
+
+**不要只用 PyPI 的 `nvidia-cuda-nvcc-cu12==12.1.105`：** 当前实测该 wheel 只有 `ptxas`，没有完整 `nvcc`。脚本使用 Conda 安装完整工具链，并固定：
+
+```text
+cuda-nvcc=12.1.105
+cuda-cudart-dev=12.1.105
+cuda-cudart=12.1.105
+cuda-version=12.1
+```
+
+assets 使用 `hf-mirror.com + aria2c` 多连接断点续传。官方 CDN 曾停滞，切换后恢复。
+
+### 3.3 环境自检
+
+```bash
+export PYTHONPATH="$PROJECT/third_party/RoboTwin:$PROJECT/third_party/RoboTwin/script"
+export LD_LIBRARY_PATH="$ROOT/envs/cuda-12.1/lib:${LD_LIBRARY_PATH:-}"
+
+"$PY" -m pip check
+"$PY" - <<'PY'
+import torch
+import sapien
+import curobo
+import pytorch3d
+import eval_policy
+from curobo.curobolib import (
+    geom_cu,
+    kinematics_fused_cu,
+    lbfgs_step_cu,
+    line_search_cu,
+    tensor_step_cu,
+)
+print('torch', torch.__version__)
+print('cuda available', torch.cuda.is_available())
+print('SAPIEN/cuRobo/PyTorch3D/eval_policy imports: OK')
+PY
+```
+
+注意先 `import torch`，再加载 cuRobo 原生扩展；否则可能出现 `libc10.so: cannot open shared object file`。
+
+单元测试：
+
+```bash
+cd "$PROJECT/src/openvla_sf"
+PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 "$PY" \
+  -m unittest discover -s geoforesight/tests -p 'test_*.py' -v
+```
+
+预期：`Ran 10 tests` 和 `OK`。
+
+渲染与 cuRobo 是不同检查。模块导入成功不代表 Vulkan 可用。
+
+---
+
+## 4. 模型权重准备
+
+需要两个本地基座：
+
+```text
+$ROOT/models/openvla-7b
+$ROOT/models/vggt/model.pt
+$ROOT/models/vggt_model.pt -> vggt/model.pt
+```
+
+如果尚未下载：
+
+```bash
+export HF_HOME="$ROOT/hf_cache"
+export HF_HUB_CACHE="$ROOT/hf_cache/hub"
+export HF_ENDPOINT=https://hf-mirror.com
+
+"$PY" - <<'PY'
+from huggingface_hub import snapshot_download
+from pathlib import Path
+root = Path('/root/rivermind-data')
+snapshot_download('openvla/openvla-7b', local_dir=root / 'models/openvla-7b')
+snapshot_download(
+    'facebook/VGGT-1B',
+    local_dir=root / 'models/vggt',
+    allow_patterns=['model.pt'],
+)
+link = root / 'models/vggt_model.pt'
+if not link.exists():
+    link.symlink_to(Path('vggt/model.pt'))
+PY
+```
 
 检查：
 
 ```bash
-ls -lh official_ckpts/vggt_model.pt
-python - <<'PY'
+ls -lh "$ROOT/models/openvla-7b/config.json"
+ls -lh "$ROOT/models/vggt_model.pt"
+```
+
+当前没有采用社区 `s1ghhh` 三视角 OFT checkpoint 作为 baseline。正式 OFT baseline 从上述 `openvla-7b` 按本协议自行训练。
+
+---
+
+## 5. 数据集准备
+
+### 5.1 下载六任务 RLDS
+
+```bash
+cd "$PROJECT"
+export HF_HOME="$ROOT/hf_cache"
+export HF_HUB_CACHE="$ROOT/hf_cache/hub"
+export HF_ENDPOINT=https://hf-mirror.com
+"$PY" scripts/download_robotwin_data.py
+```
+
+数据源：`jellyho/robotwin2_rlds`，只下载六任务，不下载完整 50 任务集合。
+
+确认：
+
+```bash
+ls "$PROJECT/data/rlds"
+```
+
+应包含六个 `robotwin_<task>` 目录。每任务 50 episodes，当前合计约 2.43GB。数据转换已处理：
+
+- `joint_action -> action`
+- 逐轨迹语言指令
+- `joint_state` 14 维 proprio
+- 第三人称 `image`
+- cache episode/frame/crop metadata
+
+### 5.2 OFT 和原版 SF 不需要离线缓存
+
+OFT 可直接训练；原版 SF 在 forward 中在线运行 current-frame VGGT 对齐，不读取 v4/v5 的 future cache。
+
+### 5.3 v4/v5 必须先提取 VGGT 缓存
+
+先做 1 episode 小缓存：
+
+```bash
+cd "$PROJECT"
+DATASET_NAME=robotwin_beat_block_hammer \
+MAX_EPISODES=1 GPU_ID=0 VGGT_BATCH_SIZE=4 \
+bash scripts/prepare_v4_cache.sh
+```
+
+预期特征形状：
+
+```text
+F: [T, 1, 8, 8, 2048]
+P: [T, 1, 8, 8, 3]
+```
+
+小缓存只用于 reader 验证，不能直接用于正式训练。
+
+再做完整缓存：
+
+```bash
+cd "$PROJECT"
+DATASET_NAME=robotwin_beat_block_hammer \
+VGGT_BATCH_SIZE=4 \
+bash scripts/prepare_v4_cache.sh
+```
+
+脚本使用四卡 shard，生成：
+
+```text
+data/vggt_cache/robotwin_beat_block_hammer/index.json
+data/vggt_cache/robotwin_beat_block_hammer/rlds_index.json
+data/vggt_cache/robotwin_beat_block_hammer/robotwin_beat_block_hammer__traj_0000...
+```
+
+当前已完成 `beat_block_hammer` 全量验证：50 episodes、5682 frames、约 714MB，所有 RLDS episode key 和 cache 帧数一一匹配。**其余五任务缓存尚未提取，需要逐任务重复该命令并修改 `DATASET_NAME`。**
+
+缓存校验：
+
+```bash
+cd "$PROJECT/src/openvla_sf"
+PYTHONPATH=. "$PY" geoforesight/verify_cache.py \
+  --cache_dir "$PROJECT/data/vggt_cache" --full --demo_reader
+```
+
+必须看到 `All checks passed.`。
+
+如果正式训练报 `RLDS/cache episode mismatch`，先检查 `rlds_index.json` 的轨迹顺序和帧数，不要直接训练绕过。finalizer 已改为按 `traj_0000...0049` 数值排序。
+
+---
+
+## 6. 先跑 smoke，再考虑正式训练
+
+### 6.1 通用设置
+
+```bash
+cd "$PROJECT"
+export WANDB_ENTITY=sacara
+export NPROC=4
+export STEPS=100
+export VAL_FREQ=25
+export DATASET_NAME=robotwin_beat_block_hammer
+```
+
+当前训练器为 0-based：`STEPS=100` 的日志编号是 0–100，即 101 次 optimizer update。这是现有语义，不是漏跑一步。
+
+每个 run 都应检查：
+
+- `[train forward]` 有 action/align/future/total。
+- `[train step]` 的 `gradient_norm` 全部有限且非零。
+- `[validation]` 在 25/50/75/100 出现。
+- 最后保存 merged model 和各组件。
+- WandB 在线 run 可访问。
+
+### 6.2 OFT
+
+```bash
+RUN_ID=oft_robotwin_beat_block_hammer_smoke100_$(date +%Y%m%d_%H%M%S) \
+bash scripts/train_oft.sh
+```
+
+预期：`align=off future=off total=<action>`。
+
+### 6.3 原版 SF
+
+```bash
+RUN_ID=sf_robotwin_beat_block_hammer_smoke100_$(date +%Y%m%d_%H%M%S) \
+bash scripts/train_sf.sh
+```
+
+预期：`future=off`，并有 `align`、`align_weighted=0.5×align`。
+
+### 6.4 v4
+
+先确认该任务完整缓存存在，再运行：
+
+```bash
+RUN_ID=v4_robotwin_beat_block_hammer_smoke100_$(date +%Y%m%d_%H%M%S) \
+bash scripts/train_v4.sh
+```
+
+预期：`align=off`，`future_weighted=0.25×future`。
+
+### 6.5 v5
+
+```bash
+RUN_ID=v5_robotwin_beat_block_hammer_smoke100_$(date +%Y%m%d_%H%M%S) \
+bash scripts/train_v5.sh
+```
+
+除总 future loss 外，还应打印 `future_k1 ... future_k8`，且 `future_weighted=0.25×future`。
+
+---
+
+## 7. 验证脚本与 checkpoint 检查
+
+### 7.1 保存训练日志
+
+如需运行验证器，先保存日志和起始时间：
+
+```bash
+RUN_ID=v4_robotwin_beat_block_hammer_smoke100_$(date +%Y%m%d_%H%M%S)
+LOG="$PROJECT/logs/${RUN_ID}.log"
+START="$PROJECT/logs/${RUN_ID}.start"
+date +%s > "$START"
+DATASET_NAME=robotwin_beat_block_hammer STEPS=100 VAL_FREQ=25 RUN_ID="$RUN_ID" \
+  bash scripts/train_v4.sh 2>&1 | tee "$LOG"
+```
+
+### 7.2 latest checkpoint：v4/v5 使用 `verify_dev.py`
+
+```bash
+cd "$PROJECT/src/openvla_sf"
+PYTHONPATH=. "$PY" geoforesight/verify_dev.py \
+  --run_dir "$PROJECT/runs/$RUN_ID" \
+  --expected_steps 100 \
+  --log "$LOG" \
+  --start_time "$START"
+```
+
+它检查：
+
+- latest checkpoint、LoRA、action head、proprio projector、future tokens、GeoHead。
+- merged safetensors 是否存在且足够大。
+- optimizer step 数量。
+- 梯度是否有限且非零。
+- 最终 validation 是否执行。
+- total loss 是否有限。
+
+**不要直接把它用于 OFT 或不带 future 组件的 SF checkpoint。**
+
+### 7.3 `verify_smoke.py` 的适用限制
+
+`geoforesight/verify_smoke.py` 要求：
+
+- `<run>--N-1_chkpt` 和 `<run>--N_chkpt` 两套连续 step checkpoint。
+- proprio/future/GeoHead 组件。
+- 对应日志。
+
+当前四个训练脚本默认 `save_latest_checkpoint_only=True` 且 `save_freq=STEPS`，只保存 final latest，**不能直接套用这个验证器，也不能用于纯 OFT。**
+
+### 7.4 所有方法都要做的通用检查
+
+```bash
+RUN_DIR="$PROJECT/runs/$RUN_ID"
+ls -lh "$RUN_DIR/dataset_statistics.json"
+ls -lh "$RUN_DIR/action_head--latest_checkpoint.pt"
+ls -lh "$RUN_DIR/proprio_projector--latest_checkpoint.pt"
+ls -lh "$RUN_DIR/lora_adapter/adapter_model.safetensors"
+ls -lh "$RUN_DIR/model.safetensors.index.json"
+
+grep '\[train step\]' "$LOG"
+grep '\[validation\]' "$LOG"
+grep '\[train forward\]' "$LOG" | tail
+```
+
+SF 另查 `align_projector--latest_checkpoint.pt`；v4/v5 另查 `future_tokens` 和 `geo_head`。
+
+如果只需快速检查 tensor：
+
+```bash
+"$PY" - <<'PY'
 import torch
-p = 'official_ckpts/vggt_model.pt'
-x = torch.load(p, map_location='cpu')
-print(type(x), len(x) if hasattr(x, '__len__') else 'n/a')
+from pathlib import Path
+run = Path('/path/to/run')
+for path in run.glob('*--latest_checkpoint.pt'):
+    state = torch.load(path, map_location='cpu', weights_only=True)
+    assert state and all(torch.isfinite(v).all() for v in state.values()), path
+    print(path.name, 'finite:', len(state), 'tensors')
 PY
 ```
 
 ---
 
-## 5. 先评测官方基线，确认环境正确
+## 8. 正式训练 stats 与 validation stats
 
-先用 2 trials 冒烟：
+### 8.1 checkpoint 中的归一化 stats
 
-```bash
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-python experiments/robot/libero/run_libero_eval.py \
-  --pretrained_checkpoint <SF官方spatial checkpoint路径> \
-  --task_suite_name libero_spatial \
-  --num_images_in_input 2 --use_proprio True --use_film False --lora_rank 32 \
-  --center_crop True --num_trials_per_task 2 --seed 7
-```
+`dataset_statistics.json` 是动作反归一化所需统计，不是 validation loss。
 
-成功后再跑 50 trials。基线结果异常时先排查环境，不要继续训练 v4/v5。
-
----
-
-## 6. VGGT 缓存：先小样本，再全量
-
-### 6.1 单卡小样本冒烟
-
-使用独立目录，避免污染正式缓存：
-
-```bash
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-CUDA_VISIBLE_DEVICES=0 python geoforesight/extract_vggt_cache.py \
-  --libero_root ~/geoforesight/LIBERO/libero/datasets \
-  --suites libero_spatial \
-  --data_suffix _no_noops \
-  --vggt_ckpt official_ckpts/vggt_model.pt \
-  --out_dir ~/geoforesight/vggt_cache_smoke \
-  --grid 8 --dtype int8 --batch_size 4 --vggt_layer -1 --rotate_180 1 \
-  --max_episodes 2
-
-python geoforesight/verify_cache.py \
-  --cache_dir ~/geoforesight/vggt_cache_smoke --full --demo_reader
-```
-
-必须看到 `All checks passed.`。检查打印的 `F` 形状为 `[T,2,8,8,2048]`，并确认没有 NaN/Inf、frame mismatch 或 reader 报错。
-
-**`--max_episodes` 只用于提取和 reader 冒烟。部分缓存不能建立完整 RLDS 索引，也不能用于训练。**
-
-### 6.2 四卡全量提取
-
-以下命令按 episode 对四个进程分片，每个进程绑定一张卡。日志写入 `~/geoforesight/logs/`：
-
-```bash
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-mkdir -p ~/geoforesight/logs
-
-for GPU in 0 1 2 3; do
-  CUDA_VISIBLE_DEVICES=$GPU python geoforesight/extract_vggt_cache.py \
-    --libero_root ~/geoforesight/LIBERO/libero/datasets \
-    --suites libero_spatial libero_object libero_goal libero_10 \
-    --data_suffix _no_noops \
-    --vggt_ckpt official_ckpts/vggt_model.pt \
-    --out_dir ~/geoforesight/vggt_cache \
-    --grid 8 --dtype int8 --batch_size 4 --vggt_layer -1 --rotate_180 1 \
-    --shard $GPU --num_shards 4 \
-    > "$HOME/geoforesight/logs/extract_${GPU}.log" 2>&1 &
-done
-wait
-```
-
-任一进程失败都要先查日志。脚本按 episode 跳过已完成项，可用相同命令续跑；不要混用不同 grid/dtype/layer/rotate 设置。
-
-若单卡 VGGT 提取 OOM，将 `--batch_size 4` 降为 2 或 1，四个进程保持一致。
-
-### 6.3 建立 RLDS ↔ 缓存精确索引
-
-**只有全量提取完成后才能执行。**每个套件单独运行：
-
-```bash
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-for SUITE in libero_spatial libero_object libero_goal libero_10; do
-  python geoforesight/build_rlds_index.py \
-    --data_root_dir ~/geoforesight/rlds \
-    --dataset_name "${SUITE}_no_noops" \
-    --libero_root ~/geoforesight/LIBERO/libero/datasets \
-    --suite "$SUITE" \
-    --cache_dir ~/geoforesight/vggt_cache \
-    --data_suffix _no_noops --split train
-done
-```
-
-该步骤按完整 action + ee/gripper state 序列匹配，不猜文件顺序。出现以下任一错误都必须停止：
-
-- `missing from the VGGT cache`：缓存不完整；
-- `episode_metadata/file_path is required`：RLDS 版本不对；
-- `no HDF5/cache match`：HDF5 与 RLDS 内容或版本不一致；
-- `matched more than once` / `identical ... sequences`：需要人工消歧，不能跳过去训练。
-
-成功后每个套件都有：
+当前 RoboTwin 使用 ALOHA `BOUNDS` 归一化，包含 action 和 proprio 的 min/max 等统计。训练集划分后计算并保存，部署使用：
 
 ```text
-~/geoforesight/vggt_cache/<suite>/rlds_index.json
+unnorm_key = robotwin_<task_name>
 ```
 
-### 6.4 全量校验并记录真实大小
+例如 `robotwin_beat_block_hammer`。该文件必须与 checkpoint 一起保留，且训练/部署 key 必须一致。
 
-```bash
-python geoforesight/verify_cache.py \
-  --cache_dir ~/geoforesight/vggt_cache --full --demo_reader \
-  | tee ~/geoforesight/logs/verify_cache.log
+### 8.2 训练日志/WandB 指标
 
-du -sh ~/geoforesight/vggt_cache ~/geoforesight/rlds \
-  ~/geoforesight/LIBERO/libero/datasets
-```
+WandB prefix 为 `VLA Train`，主要关注：
 
-确认每个套件打印 `rlds_index=True`，最后为 `All checks passed.`，并保存日志。
-
----
-
-## 7. v4/v5 训练
-
-### 7.1 共同参数
-
-正式和开发命令均保持：
-
-```text
-H=8
-M=32
-align_layer_future=24
-use_current_sf=False
-future_loss_coeff=0.5
-align_loss_coeff=0.5              # 保留但不生效；本轮不改 loss 权重
-cache_grid=8
-residual_target=True
-change_weighting=True
-轻量 GeoHead：共享线性投影 + 2×2 网格展开，无 cross-attention
-双视角 + proprio + L1 action head
-```
-
-以下以 LIBERO-Spatial 为例。其他套件同时替换 `dataset_name`、`task_suite_name` 和 run ID。
-
-### 7.2 v4：先 2 step GPU 冒烟
-
-```bash
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-export HF_HOME=$PWD/hf_cache
-
-torchrun --standalone --nnodes 1 --nproc-per-node 4 vla-scripts/finetune_align.py \
-  --vla_path openvla/openvla-7b \
-  --vggt_path official_ckpts/vggt_model.pt \
-  --data_root_dir ~/geoforesight/rlds \
-  --dataset_name libero_spatial_no_noops \
-  --run_root_dir ~/geoforesight/runs_smoke \
-  --run_id_override v4_spatial_smoke \
-  --pooling_func bilinear --vla_layers_align 24 --vggt_layers_align -1 \
-  --align_loss_type cosine --align_loss_coeff 0.5 --use_current_sf False \
-  --use_l1_regression True --use_diffusion False --use_film False \
-  --use_vlm_norm True --use_vggt_pe True \
-  --num_images_in_input 2 --use_proprio True \
-  --batch_size 2 --grad_accumulation_steps 8 \
-  --learning_rate 5e-4 --num_steps_before_decay 100000 \
-  --max_steps 2 --save_freq 100000 \
-  --save_latest_checkpoint_only True --merge_lora_during_training False \
-  --image_aug True --lora_rank 32 \
-  --future_mode single --num_future_tokens 32 --action_conditioned True \
-  --future_horizon 8 --align_layer_future 24 --future_loss_coeff 0.5 \
-  --residual_target True --change_weighting True --cache_grid 8 \
-  --vggt_cache_dir ~/geoforesight/vggt_cache \
-  --wandb_entity <你的wandb_entity> --wandb_project geoforesight-smoke
-```
-
-v5 冒烟：将 run ID 改为 `v5_spatial_smoke`，并将 `--future_mode single` 改为 `--future_mode step`，其余不变。
-
-**通过标准：**
-
-1. 四个 rank 都能完成 forward/backward 和 optimizer step；
-2. 无 RLDS/cache episode mismatch、shape mismatch、NaN、CUDA OOM；
-3. v4 日志有 `future_loss`，输出预测形状为 `[B,128,2048]`；
-4. v5 日志有 `future_loss` 和 `future_loss_k1 ... future_loss_k8`，输出预测形状为 `[B,8,128,2048]`；
-5. 不出现 `align_loss`，checkpoint 不含 `align_projector--*.pt`，确认原 SF 分支确实关闭；
-6. 使用 `nvidia-smi` 记录每卡峰值附近显存，并记录 2 step 的耗时。
-
-### 7.3 100–500 step 开发观察
-
-将上述命令修改：
-
-```text
---run_root_dir ~/geoforesight/runs_dev
---run_id_override v4_spatial_dev       # v5 对应改名
---max_steps 500
---save_freq 500
---save_latest_checkpoint_only True
---merge_lora_during_training True
---wandb_project geoforesight-dev
-```
-
-先跑 v4，再跑 v5。保存命令、git diff、显存与耗时。若 loss 为 NaN、缓存读取频繁报错或吞吐不可接受，先停止，不进入正式训练。
-
-注意：原 SF 训练脚本固定 `WANDB_MODE=offline`，因此日志默认写在当前工作目录下的 `wandb/offline-run-*`，不会自动上传到网页。检查本地指标后可同步：
-
-```bash
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-wandb sync wandb/offline-run-*
-```
-
-同步成功后再保存 wandb 网页链接；不要只在命令前临时设置 `WANDB_MODE=online`，因为脚本内部会再次覆盖为 offline。
-
-### 7.4 50k 开发版 / 150k 正式版
-
-确认 500 step 曲线后，使用：
-
-```text
---run_root_dir ~/geoforesight/runs
---run_id_override v4_spatial            # v5 改为 v5_spatial
---max_steps 50005                       # 正式确认后改 150005
---save_freq 10000
---save_latest_checkpoint_only True
---merge_lora_during_training True
---wandb_project geoforesight
-```
-
-其余与 §7.2 相同。不要同时启动 v4/v5 两组四卡任务。
-
-**4×L40 的 50k/150k 墙钟时间目前没有实测。**先用 100–500 step 测得每个 optimizer step 的平均秒数，再估算：
-
-```text
-预计小时数 ≈ max_steps × 每 optimizer step 秒数 ÷ 3600
-```
-
-缓存提取时间也先根据 smoke 的实际 episodes/hour 估算，不沿用 8×A100 的旧估计。
-
-### 7.5 Resume
-
-latest checkpoint 路径示例：
-
-```text
-~/geoforesight/runs/v4_spatial
-```
-
-在原训练命令基础上修改：
-
-```text
---vla_path ~/geoforesight/runs/v4_spatial
---run_root_dir ~/geoforesight/runs
---run_id_override v4_spatial
---resume True
---resume_step 50000
---max_steps 150005
-```
-
-要求该目录已有 merged model、LoRA adapter、action head、future tokens 和轻量 GeoHead；只有 `use_current_sf=True` 的运行才需要 align projector。代码会优先找 `<module>--50000_checkpoint.pt`，不存在时找 `<module>--latest_checkpoint.pt`。旧 cross-attention GeoHead 与新轻量头不兼容，不能混用 resume。
-
-**当前 resume 是 warm restart：不保存/恢复 optimizer、scheduler 和 dataloader 位置。**不要把 resume 后的曲线当作严格不中断的同一次优化轨迹。
-
----
-
-## 8. LIBERO 评测
-
-### 8.1 合并 LoRA
-
-若训练时 `merge_lora_during_training=True`，checkpoint 已有 merged model，可跳过。否则：
-
-```bash
-cd ~/geoforesight/Spatial-Forcing/openvla-SF
-python vla-scripts/merge_lora_weights_and_save.py \
-  --base_checkpoint openvla/openvla-7b \
-  --lora_finetuned_checkpoint_dir ~/geoforesight/runs/v4_spatial
-```
-
-v5 替换 checkpoint 路径。
-
-### 8.2 先 2 trials，再 50 trials
-
-```bash
-python experiments/robot/libero/run_libero_eval.py \
-  --pretrained_checkpoint ~/geoforesight/runs/v4_spatial \
-  --task_suite_name libero_spatial \
-  --num_images_in_input 2 --use_proprio True --use_film False --lora_rank 32 \
-  --center_crop True --num_trials_per_task 2 --seed 7 \
-  --local_log_dir ~/geoforesight/eval_logs/v4_spatial_smoke
-```
-
-冒烟通过后：
-
-```bash
-python experiments/robot/libero/run_libero_eval.py \
-  --pretrained_checkpoint ~/geoforesight/runs/v4_spatial \
-  --task_suite_name libero_spatial \
-  --num_images_in_input 2 --use_proprio True --use_film False --lora_rank 32 \
-  --center_crop True --num_trials_per_task 50 --seed 7 \
-  --local_log_dir ~/geoforesight/eval_logs/v4_spatial_seed7
-```
-
-v5 只替换 checkpoint 和日志目录。正式结果按约定跑 seed 7/8/9，报告 mean±std；不要只挑表现最好的 seed。
-
-评测不需要以下任何参数或文件：
-
-```text
-future_mode / vggt_cache_dir / rlds_index.json / VGGT 教师 / GeoHead
-```
-
----
-
-## 9. 必查的一致性
-
-| 项目 | 要求 |
+| 指标 | 含义 |
 |---|---|
-| 数据根目录 | 训练用 `~/geoforesight/rlds`，缓存提取用 LIBERO `datasets` 根目录 |
-| HDF5 后缀 | 缓存与索引都使用 `_no_noops` |
-| 缓存参数 | 提取与训练均为 grid 8、VGGT 最后一层、双视角、180°旋转 |
-| crop | 训练 `image_aug=True`，评测 `center_crop=True` |
-| 输入 | 训练/评测均双视角、proprio、非 FiLM、LoRA rank 32 |
-| 动作头 | v4/v5 都是 L1，不使用 diffusion |
-| v4/v5 对照 | 除 future_mode、run ID、输出目录外，其他配置一致 |
-| checkpoint | 不要误把单独 LoRA adapter 目录当作 merged model 评测 |
+| `Action Loss` | action L1 |
+| `Align Loss` | 原版 SF 的 current-frame cosine loss |
+| `Align Loss Weighted` | `0.5 × Align Loss` |
+| `Future Loss` | v4/v5 几何 future cosine loss |
+| `Future Loss Weighted` | `0.25 × Future Loss` |
+| `Future Loss K1...K8` | v5 各 horizon 分项 |
+| `Total Loss` | action + 对应辅助 loss |
+| `Gradient Norm` | 每次 optimizer update 的梯度范数，必须有限且非零 |
+| `Learning Rate` | 当前学习率 |
+
+日志打印示例：
+
+```text
+OFT: action=... align=off future=off total=...
+SF:  action=... align=... align_weighted=... future=off total=...
+v4:  action=... align=off future=... future_weighted=... total=...
+v5:  action=... align=off future=... future_weighted=... future_k1=... ... future_k8=... total=...
+```
+
+### 8.3 validation 指标
+
+终端格式：
+
+```text
+[validation] step=N batches=M action_loss=...
+```
+
+WandB prefix 为 `VLA Val`。
+
+**这里打印的 `action_loss` 是 action L1，不是 total loss。**
+
+- v4/v5：`geo=None`，不计算 future validation loss，因此没有 future val stats。
+- SF：可计算 align 相关指标并写入 WandB，但终端标题仍为 action loss；横向比较时统一看 action L1。
+- validation 波动很常见，不要只根据单个 step 判断方法优劣。
+- 正式选择 checkpoint 时应结合 validation 趋势与真实 rollout，不能只看 train loss。
+
+新协议尚无 GPU 复验结果，因此目前不能提供可信的正式 loss 合理区间。先要求有限、非 NaN、总体可学习，再根据同协议多 run 判断。
 
 ---
 
-## 10. 常见报错处理
+## 9. 正式长训命令与当前限制
 
-1. **OOM**：先确认无其他进程；把 batch 2/accum 8 改为 batch 1/accum 16。不要通过减小 global batch 来直接比较正式结果。
-2. **缺少 `rlds_index.json`**：完整提取后运行 `build_rlds_index.py`；部分 smoke 缓存本来就不能训练。
-3. **RLDS/cache length mismatch**：数据或索引错配，重新检查 RLDS 版本、no_noops HDF5 和索引，不要跳过样本。
-4. **cache episode 越界**：检查是否对 dlimp 读取顺序做了额外 shuffle，或 `rlds_index.json` 是否由另一份数据生成。
-5. **pred/target shape mismatch**：训练 `cache_grid` 与缓存 grid 不一致，或视角数不是 2。
-6. **crop 相关 shape 错误**：保留完整 traceback；这是当前尚未经过真实 TensorFlow/PyTorch 冒烟的区域，不要自行关闭 crop 后继续正式实验。
-7. **FlashAttention 自定义 mask 报错**：当前 v4/v5 不需要 `future_read_mask=False`，保持默认 True。
-8. **LIBERO 首次启动 EOFError**：检查 `~/.libero/config.yaml` 和 `LIBERO_CONFIG_PATH`。
-9. **评测成功率明显异常**：先检查 merged checkpoint、`center_crop`、双视角/proprio、unnorm key 与官方基线，不要先改模型代码。
-10. **Hugging Face 下载失败**：可尝试 `export HF_ENDPOINT=https://hf-mirror.com`，下载后仍须校验文件完整性。
+### 9.1 单任务长训模板
+
+例如 OFT：
+
+```bash
+cd "$PROJECT"
+export WANDB_ENTITY=sacara
+export DATASET_NAME=robotwin_beat_block_hammer
+export STEPS=100000
+export VAL_FREQ=1000
+RUN_ID=oft_${DATASET_NAME}_$(date +%Y%m%d_%H%M%S) \
+  bash scripts/train_oft.sh
+```
+
+SF/v4/v5 将脚本名替换即可；v4/v5 必须先有对应任务完整缓存。`STEPS=100000` 按当前 0-based 语义会产生 100001 次 update。
+
+### 9.2 当前不能直接视为六任务全自动正式流水线
+
+在正式长训前必须确认：
+
+1. **定期保存：** 当前 `save_freq=STEPS`，只在最后保存；中间崩溃没有 checkpoint。
+2. **断点续训：** 当前没有完整保存/恢复 optimizer、scheduler 状态，不是严格 resume。
+3. **validation 频率：** 默认 25 太密，长训需类似 1000 的设置。
+4. **缓存：** 其余五任务 VGGT 缓存尚未提取。
+5. **存储：** 默认每个 run 都生成约 19GB merged，必须制定清理计划。
+6. **数据划分：** 当前是 42 train + 8 val，若需 50 全训须先定独立 val。
+7. **调度：** 没有六任务统一运行/失败恢复脚本。
+8. **WandB：** 在线日志需要可用网络与代理。
+
+因此，现有脚本适合单任务模板和 smoke；不要未经检查直接排六任务四方法 100k。
 
 ---
 
-## 11. 每个阶段需要回传的内容
+## 10. 部署推理与 RoboTwin 评测
 
-### 环境与基线
+### 10.1 先做渲染检查
 
-- `nvidia-smi`、关键包版本；
-- 官方 SF checkpoint 的 2 trials 冒烟日志和正式评测结果。
+```bash
+cd "$PROJECT/third_party/RoboTwin"
+export CUDA_VISIBLE_DEVICES=0
+export PYTHONPATH=.:script
+export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json
+export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
+"$PY" script/test_render.py
+```
 
-### 缓存
+必须看到 `Render Well` 才能继续。看到 `Render Error` 时，正式入口不会执行任何 trial。
 
-- 提取命令、四个分片日志；
-- `verify_cache.log`；
-- 每套件 episodes、frames、实际 GB、`rlds_index=True`；
-- 若索引失败，完整 traceback，不要只截最后一行。
+### 10.2 cuRobo 独立 warmup
 
-### 训练
+```bash
+cd "$PROJECT/third_party/RoboTwin"
+export CUDA_VISIBLE_DEVICES=0
+export PYTHONPATH=.
+"$PY" - <<'PY'
+import torch
+from curobo.wrap.reacher.motion_gen import MotionGen, MotionGenConfig
+config = MotionGenConfig.load_from_robot_config(
+    '/root/rivermind-data/geoforesight/robotwin/third_party/RoboTwin/assets/embodiments/aloha-agilex/curobo_left.yml',
+    None,
+    num_ik_seeds=1,
+    num_graph_seeds=1,
+    num_trajopt_seeds=1,
+    interpolation_steps=100,
+)
+motion_gen = MotionGen(config)
+motion_gen.warmup()
+print('cuRobo MotionGen CUDA warmup: OK')
+PY
+```
 
-- v4/v5 完整命令、代码 diff、wandb 链接；
-- 2 step 与 500 step 的显存、耗时、action loss、future loss；首轮不应出现 SF `align_loss`；
-- v5 额外提供 `future_loss_k1 ... future_loss_k8` 曲线；
-- checkpoint 目录清单。
+### 10.3 部署配置
 
-### 评测
+当前 `eval_oft.sh` 默认：
 
-- 每个 seed 的完整日志、每任务成功率、平均成功率；
-- 失败 rollout 的视频/日志保留，不要只回传一个平均数。
+```text
+num_images_in_input=1
+use_proprio=True
+num_open_loop_steps=25
+ACTION_DIM=14
+PROPRIO_DIM=14
+```
+
+OFT/SF/v4/v5 的旧 merged checkpoint 都已验证能对真实 RLDS 图像输出有限的 `(25,14)` 动作。新协议 checkpoint 仍需重新复验，不能只改开关后使用旧的无 proprio 权重。
+
+### 10.4 正式 Easy/Hard 评测
+
+单任务示例：
+
+```bash
+cd "$PROJECT"
+CKPT=/path/to/merged_checkpoint
+
+# Easy，100 trials
+scripts/eval_oft.sh beat_block_hammer demo_clean "$CKPT" 7 0
+
+# Hard，100 trials
+scripts/eval_oft.sh beat_block_hammer demo_randomized "$CKPT" 7 0
+```
+
+官方 `eval_policy.py` 每次默认 100 trials。若使用 seeds 7/8/9，应明确是扩展为更多 trials 还是分配 trials，报告时不要混算。
+
+主协议是每任务 Easy 100 + Hard 100。正式跑前先少量 rollout 验证，不要在渲染未通过时批量排队。
+
+---
+
+## 11. 常见问题与排错
+
+### 11.1 `nvcc` 不存在
+
+不要继续重试同一 pip wheel。使用 `scripts/prepare_robotwin_runtime.sh` 中的 Conda CUDA 12.1 工具链。经典 Conda 求解器很慢时，使用 `--solver=libmamba`。
+
+### 11.2 `cuda_runtime_api.h` 缺失
+
+安装并固定 `cuda-cudart-dev=12.1.105` 和 `cuda-cudart=12.1.105`，避免自动混入 CUDA 13.3 runtime。
+
+### 11.3 编译进程直接 `Killed`
+
+当前曾发生 cgroup `oom_kill`，不是源码兼容性错误。16GB 容器内不要并行编译 cuRobo 和 PyTorch3D，使用：
+
+```bash
+export MAX_JOBS=1
+```
+
+串行构建后两者均已成功。
+
+### 11.4 `pkg_resources` 缺失
+
+使用官方固定的：
+
+```bash
+"$PY" -m pip install setuptools==69.5.1
+```
+
+### 11.5 VGGT 提取前整卡被 TensorFlow 占满
+
+原因是 TensorFlow 默认预留 GPU 显存。`extract_rlds_vggt_cache.py` 已显式禁用 TensorFlow GPU；TensorFlow 只负责 CPU RLDS 读取，VGGT 使用 PyTorch CUDA。
+
+### 11.6 JPEG bytes 被当成 URI
+
+RLDS 图像是逐帧 JPEG bytes，不能整段传给 `imageio.imread`。当前 `decode_image_sequence` 已处理，不要回退该修改。
+
+### 11.7 `RLDS/cache episode mismatch`
+
+检查 episode 映射、帧数和 `rlds_index.json` 排序。四 shard 的插入顺序不是 RLDS 顺序，finalizer 必须按轨迹编号排序。
+
+### 11.8 WandB 403
+
+优先恢复代理并重新登录，不要改成 offline 来跳过正式日志要求。
+
+### 11.9 `Render Error`
+
+当前最可能原因是 8 卡机只分配 4 卡后，Vulkan 的宿主机全局 GPU 枚举与容器可见设备不一致：
+
+- 容器可见 `/dev/nvidia1`–`/dev/nvidia4`。
+- `/proc/driver/nvidia/gpus` 仍暴露宿主机全部 8 卡。
+- NVIDIA ICD 初始化返回 `VK_ERROR_INITIALIZATION_FAILED (-3)`，随后无法取得 `vkCreateInstance`。
+
+系统 580.119.02 和本地 550.163.01 用户态库均失败，PRIME offload 和禁用 Optimus 也无效。需要平台检查 graphics capability、热挂载与 Vulkan 配置。**这不是 checkpoint 问题，也不是成功率为 0；当前是 0 trials。不要用 CPU 渲染结果替代正式评测。**
+
+---
+
+## 12. 已有结果与历史记录
+
+### 12.1 旧 RoboTwin smoke：无 proprio、future=0.5
+
+以下只用于证明训练、梯度、checkpoint 和部署链路，**不属于当前正式协议**：
+
+| 方法 | validation @25 | @50 | @75 | @100 | WandB |
+|---|---:|---:|---:|---:|---|
+| OFT | 0.641953 | 0.466582 | 0.740508 | 0.464941 | `sacara/robotwin-oft/runs/ctrubb7r` |
+| 原版 SF | 1.396328 | 1.209102 | 0.594570 | 0.789258 | `sacara/robotwin-sf/runs/dtfvl1y3` |
+| v4 | 0.930937 | 1.536250 | 0.961953 | 1.073750 | `sacara/robotwin-geoforesight/runs/f68moisg` |
+| v5 | 1.241797 | 1.367109 | 0.785352 | 1.115117 | `sacara/robotwin-geoforesight/runs/gqmgkx51` |
+
+四个 run 均有非零有限梯度、merged checkpoint 和真实图像 `(25,14)` 推理。首个 v4 run `ao0m03wy` 因缓存索引顺序问题在 step 0 前退出，无有效 checkpoint，不应纳入结果。
+
+### 12.2 新协议状态
+
+- `proprio=True`、v4/v5 `future_loss_coeff=0.25` 已统一。
+- 10 个单元测试和静态部署检查通过。
+- GPU 在准备新协议 smoke 前被回收，因此新协议的真实训练、validation、checkpoint 和部署复验仍待完成。
+
+### 12.3 LIBERO 历史结果（与当前 RoboTwin 实验分开）
+
+这些产物已按存储要求清理，仅保留结论：
+
+- v4/v5 LIBERO smoke 的梯度、checkpoint 和 validation 已通过。
+- v4 100-step validation `0.284668`；v5 `0.330176`。
+- 官方 SF 小评测 20/20；官方 OpenVLA 原生路径 7/20；早期 100-step v4/v5 均为 0/20，不能据此判断方法无效。
+- 原始 SF 约 7.17 秒/step，v4 离线缓存约 5.5 秒/step，SF+v4 约 9.2 秒/step。
+- future=0.25 在 LIBERO 上更均衡，但 100-step 内没有稳定 validation 收益。
+
+---
+
+## 13. 提交前检查清单
+
+- [ ] 单视角 + proprio 配置一致。
+- [ ] v4/v5 future 权重为 0.25，SF align 权重为 0.5。
+- [ ] 数据为六任务各自的 clean RLDS，未混入 randomized demos。
+- [ ] v4/v5 对应任务缓存完整且 `verify_cache.py` 通过。
+- [ ] 10 个单元测试通过。
+- [ ] 新协议 smoke 的梯度、validation、checkpoint 和 WandB 均通过。
+- [ ] `dataset_statistics.json` 与部署 `unnorm_key` 一致。
+- [ ] checkpoint 中包含 proprio projector。
+- [ ] `Render Well` 和 cuRobo warmup 通过后才做 rollout。
+- [ ] 已明确定期保存、断点恢复和 merged 清理策略。
+- [ ] 未把代理订阅、WandB key、数据、缓存或权重提交到 Git。
