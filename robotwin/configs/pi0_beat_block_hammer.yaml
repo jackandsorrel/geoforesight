@@ -1,0 +1,16 @@
+task_name: beat_block_hammer
+task_config: demo_clean
+train_config_name: pi0_base_aloha_robotwin_full
+model_name: demo_clean
+checkpoint_id: 30000
+seed: 0
+gpu_id: 0
+weights:
+  repo_id: siyuhsu/pi0_base_aloha_robotwin_full
+  task_prefix: pi0_beat_block_hammer_aug
+  includes:
+    - params
+    - assets
+  excludes:
+    - train_state
+  approximate_size_gb: 12.0

@@ -1,0 +1,14 @@
+checkpoints/
+data/
+logs/
+eval_result/
+.cache/
+.venv/
+processed_data/
+training_data/
+__pycache__/
+*.pyc
+!src/openvla_sf/prismatic/vla/datasets/
+!src/openvla_sf/prismatic/vla/datasets/**
+__pycache__/
+*.pyc
