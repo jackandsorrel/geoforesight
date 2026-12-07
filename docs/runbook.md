@@ -28,6 +28,8 @@
 - 25 步、14 维 action chunk。
 - 默认 global batch 8：4 卡 × 每卡 batch 1 × 梯度累积 2。
 - 正式目标约 100k steps。
+
+**GPU 数量不同时必须调整并行配置：** 保持 `NPROC × BATCH_SIZE × GRAD_ACCUM = 8`。每卡 batch 1 时，1/2/4/8 卡分别使用梯度累积 8/4/2/1，并同步修改 `NPROC`。`prepare_v4_cache.sh` 默认按 GPU 0–3 做 4 shard，卡数不同也需要修改 shard 数和循环，不能直接照搬。
 - Easy/clean 与 Hard/randomized 是两种评测设置，不是两套训练数据混合。
 
 论文依据：[JEPA-VLA 第 4.2 节](https://arxiv.org/html/2602.11832v1#S4.SS2)明确写到 RoboTwin2.0 使用官方 50 clean trajectories、batch size 8、约 100k steps。单视角有明确依据；proprio 按当前实验决定开启。
